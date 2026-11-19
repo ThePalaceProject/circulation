@@ -67,6 +67,16 @@ _PERIODICAL_LINK_FIELDS: Final[tuple[str, ...]] = (
     "issue_position",
 )
 
+_PERIODICAL_FIELDS: Final[frozenset[str]] = frozenset(_PERIODICAL_LINK_FIELDS) | {
+    "periodical"
+}
+"""Every field that only means anything for an issue of a periodical.
+
+The resolved link above, plus the unresolved `periodical` an importer reads it
+from. The fingerprint leaves out whichever of them are unset, so a field added
+to the link is covered here rather than having to be listed twice.
+"""
+
 _REL_REQUIRES_NEW_PRESENTATION_EDITION: list[str] = [
     LinkRelations.IMAGE,
     LinkRelations.THUMBNAIL_IMAGE,
@@ -157,8 +167,23 @@ class BibliographicData(BaseMutableData):
         returned here is applied by ``model_dump(exclude=...)`` to top-level names
         only. Including ``circulation`` would pull a nested, always-changing timestamp
         into the fingerprint and re-import every book on every run.
+
+        The periodical fields are left out as well, but only while they are
+        unset, which is why this is worked out per object rather than being a
+        fixed set. A book that is not an issue of anything hashes exactly as it
+        did before those fields existed, so adding them does not change the
+        fingerprint of every title already stored and does not send every title
+        through a needless re-apply the next time an import touches it. An
+        issue of a magazine does carry them, so a change to one is still a
+        change worth re-importing.
+
+        This is a trade: a little work on every hash, against having to
+        invalidate every stored fingerprint whenever these fields change.
         """
-        return super().fields_excluded_from_hash().union({"circulation"})
+        excluded = super().fields_excluded_from_hash().union({"circulation"})
+        return excluded | {
+            field for field in _PERIODICAL_FIELDS if getattr(self, field) is None
+        }
 
     @classmethod
     def from_edition(cls, edition: Edition) -> BibliographicData:
