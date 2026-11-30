@@ -67,78 +67,73 @@ def test_an_unreadable_issn_urn_is_left_alone(
     assert row.identifier == stored
 
 
-def test_other_uri_identifiers_are_untouched(
+@pytest.mark.parametrize(
+    "identifier_type,identifier",
+    [
+        pytest.param("URI", "https://example.org/a-book", id="a_url"),
+        pytest.param("URI", "urn:isbn:9780306406157", id="another_kind_of_urn"),
+        pytest.param("ISBN", "9780306406157", id="not_a_urn_at_all"),
+    ],
+)
+def test_other_identifiers_are_untouched(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
+    identifier_type: str,
+    identifier: str,
 ) -> None:
-    """Only ISSN URNs are converted. Every other URI is left as it is."""
+    """Only ISSN URNs are converted. Everything else is left exactly as it was."""
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
-    url_id = alembic_database.identifier(
-        identifier_type="URI", identifier="https://example.org/a-book"
+    identifier_id = alembic_database.identifier(
+        identifier_type=identifier_type, identifier=identifier
     )
-    isbn_urn_id = alembic_database.identifier(
-        identifier_type="URI", identifier="urn:isbn:9780306406157"
-    )
-    isbn_id = alembic_database.identifier(identifier_type="ISBN")
 
     alembic_runner.migrate_up_one()
 
-    assert alembic_database.fetch_identifier(url_id).type == "URI"
-    assert alembic_database.fetch_identifier(isbn_urn_id).type == "URI"
-    assert alembic_database.fetch_identifier(isbn_id).type == "ISBN"
+    row = alembic_database.fetch_identifier(identifier_id)
+    assert (row.type, row.identifier) == (identifier_type, identifier)
 
 
-def test_a_collision_leaves_the_second_row_alone(
+@pytest.mark.parametrize(
+    "existing_type,existing_identifier",
+    [
+        pytest.param("URI", "urn:issn:0317-8471", id="an_earlier_urn"),
+        pytest.param("ISSN", "0317-8471", id="an_issn_already_stored"),
+    ],
+)
+def test_a_collision_leaves_the_later_row_alone(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
+    existing_type: str,
+    existing_identifier: str,
 ) -> None:
-    """Two URNs for one ISSN cannot both be converted.
+    """Only one row can hold a given ISSN, so the later one is left for a person.
 
     `identifiers` is unique on (type, identifier), and merging two identifiers
-    means moving everything attached to them, so the migration converts the
-    first and leaves the second for a person to deal with.
+    means moving everything attached to both, so the migration converts what it
+    can and leaves the rest alone rather than guessing. It makes no difference
+    whether the ISSN is already held by an ISSN identifier or by an earlier URN
+    that this same migration converts: either way the later row is untouched.
     """
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
-    first_id = alembic_database.identifier(
-        identifier_type="URI", identifier="urn:issn:0317-8471"
+    existing_id = alembic_database.identifier(
+        identifier_type=existing_type, identifier=existing_identifier
     )
-    second_id = alembic_database.identifier(
+    # Normalizes to 0317-8471 as well, so it cannot have it too.
+    later_id = alembic_database.identifier(
         identifier_type="URI", identifier="urn:issn:03178471"
     )
 
     alembic_runner.migrate_up_one()
 
-    first = alembic_database.fetch_identifier(first_id)
-    second = alembic_database.fetch_identifier(second_id)
-    assert (first.type, first.identifier) == ("ISSN", "0317-8471")
+    existing = alembic_database.fetch_identifier(existing_id)
+    later = alembic_database.fetch_identifier(later_id)
+    assert (existing.type, existing.identifier) == ("ISSN", "0317-8471")
     # Left as it was, so nothing attached to it is lost.
-    assert (second.type, second.identifier) == ("URI", "urn:issn:03178471")
-
-
-def test_a_collision_with_an_existing_issn_leaves_the_urn_alone(
-    alembic_runner: MigrationContext,
-    alembic_database: AlembicDatabaseFixture,
-) -> None:
-    """An ISSN identifier that already exists wins over a URN for the same ISSN."""
-    alembic_runner.migrate_down_to(REVISION)
-    alembic_runner.migrate_down_one()
-
-    issn_id = alembic_database.identifier(
-        identifier_type="ISSN", identifier="0317-8471"
-    )
-    urn_id = alembic_database.identifier(
-        identifier_type="URI", identifier="urn:issn:0317-8471"
-    )
-
-    alembic_runner.migrate_up_one()
-
-    assert alembic_database.fetch_identifier(issn_id).identifier == "0317-8471"
-    urn = alembic_database.fetch_identifier(urn_id)
-    assert (urn.type, urn.identifier) == ("URI", "urn:issn:0317-8471")
+    assert (later.type, later.identifier) == ("URI", "urn:issn:03178471")
 
 
 def test_downgrade_turns_issns_back_into_urns(
