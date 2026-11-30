@@ -12,9 +12,6 @@ editions, license pools, the work -- is left stranded. This migration converts
 those rows in place, so their id, their foreign keys, and everything attached
 through them, all survive.
 
-The Palace Project's own databases hold no such rows. This is open source
-though, and another operator's database may well hold some.
-
 A row is left alone, and logged, when:
 
 - the URN does not hold a readable ISSN, so there is nothing to convert it to;
@@ -24,11 +21,19 @@ A row is left alone, and logged, when:
   between them, which is not something to do unattended in a migration. The
   log names both rows so an operator can decide.
 
+Normalizing loses the spelling the URN arrived in: "urn:issn:03178471" and
+"urn:issn:0317-8471" both become "0317-8471". The previous release looks a URN
+up exactly as the feed wrote it, so a downgrade that rebuilt the URN from the
+ISSN would hand it a key that finds nothing -- this migration's own problem,
+in reverse. So each converted row's original value is recorded, and the
+downgrade puts back what was actually there. The record is kept in a table of
+its own, created only when there is something to record and dropped on the way
+back down.
+
 One caveat worth knowing when this runs. Migrations here run online, while the
 previous release is still serving traffic, and that release still reads an
 ISSN URN as a URI. So a feed imported during the deploy window can recreate a
-row this migration has just converted. There will be very few, and rerunning
-this migration would pick them up.
+row this migration has just converted.
 
 Revision ID: 6f084f28e64b
 Revises: 5ca948100902
@@ -53,6 +58,11 @@ depends_on = None
 log = migration_logger(revision)
 
 ISSN_URN_PREFIX = "urn:issn:"
+
+# Where each converted row's original value is kept, so the downgrade can put
+# back the exact string rather than a rebuilt one. Named for this revision so
+# it cannot be mistaken for part of the schema.
+BACKUP_TABLE = "issn_urn_backup_6f084f28e64b"
 
 # Deliberately a copy of what palace.manager.util.issn does, rather than an
 # import of it. A migration has to keep behaving the way it did on the day it
@@ -103,6 +113,12 @@ def upgrade() -> None:
         log.info("No URI identifier holds an ISSN URN. Nothing to convert.")
         return
 
+    op.create_table(
+        BACKUP_TABLE,
+        sa.Column("identifier_id", sa.Integer, primary_key=True),
+        sa.Column("original_identifier", sa.Unicode, nullable=False),
+    )
+
     converted = 0
     unreadable: list[tuple[int, str]] = []
     collided: list[tuple[int, str, str, int]] = []
@@ -132,6 +148,13 @@ def upgrade() -> None:
 
         conn.execute(
             sa.text(
+                f"INSERT INTO {BACKUP_TABLE} (identifier_id, original_identifier) "
+                "VALUES (:id, :original)"
+            ),
+            {"id": row.id, "original": row.identifier},
+        )
+        conn.execute(
+            sa.text(
                 "UPDATE identifiers SET type = 'ISSN', identifier = :issn WHERE id = :id"
             ),
             {"issn": issn, "id": row.id},
@@ -156,46 +179,49 @@ def upgrade() -> None:
 def downgrade() -> None:
     conn = op.get_bind()
 
-    rows = conn.execute(
+    if not sa.inspect(conn).has_table(BACKUP_TABLE):
+        # The upgrade found nothing to convert, so there is nothing to undo.
+        # An ISSN identifier that was never a URN is left alone: it was not
+        # this migration's doing, and inventing a URN for it would be making
+        # up a value no feed ever sent.
+        log.info("No converted ISSN URNs were recorded. Nothing to put back.")
+        return
+
+    recorded = conn.execute(
         sa.text(
-            "SELECT id, identifier FROM identifiers WHERE type = 'ISSN' ORDER BY id"
+            f"SELECT identifier_id, original_identifier FROM {BACKUP_TABLE} "
+            "ORDER BY identifier_id"
         )
     ).fetchall()
 
-    if not rows:
-        log.info("No ISSN identifiers. Nothing to convert back.")
-        return
-
-    # This turns every ISSN identifier back into a URN, not only the ones the
-    # upgrade converted. That is the point: once the application is back on
-    # the older code, a URN is the form it reads and the form it would have
-    # written for the same feed.
     reverted = 0
     collided: list[tuple[int, str, int]] = []
 
-    for row in rows:
-        urn = ISSN_URN_PREFIX + row.identifier
+    for row in recorded:
         existing = conn.execute(
             sa.text(
-                "SELECT id FROM identifiers WHERE type = 'URI' AND identifier = :urn"
+                "SELECT id FROM identifiers WHERE type = 'URI' AND identifier = :value"
             ),
-            {"urn": urn},
+            {"value": row.original_identifier},
         ).scalar()
         if existing is not None:
-            collided.append((row.id, urn, existing))
+            collided.append((row.identifier_id, row.original_identifier, existing))
             continue
 
         conn.execute(
             sa.text(
-                "UPDATE identifiers SET type = 'URI', identifier = :urn WHERE id = :id"
+                "UPDATE identifiers SET type = 'URI', identifier = :value "
+                "WHERE id = :id AND type = 'ISSN'"
             ),
-            {"urn": urn, "id": row.id},
+            {"value": row.original_identifier, "id": row.identifier_id},
         )
         reverted += 1
 
-    log.info(f"Converted {reverted} ISSN identifier(s) back to URI identifiers.")
-    for identifier_id, urn, other_id in collided:
+    op.drop_table(BACKUP_TABLE)
+
+    log.info(f"Put {reverted} identifier(s) back the way the URN arrived.")
+    for identifier_id, value, other_id in collided:
         log.warning(
-            f"Left identifier {identifier_id} as an ISSN: {urn!r} is already "
+            f"Left identifier {identifier_id} as an ISSN: {value!r} is already "
             f"identifier {other_id}."
         )

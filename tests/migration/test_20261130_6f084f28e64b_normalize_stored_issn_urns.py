@@ -136,16 +136,32 @@ def test_a_collision_leaves_the_later_row_alone(
     assert (later.type, later.identifier) == ("URI", "urn:issn:03178471")
 
 
-def test_downgrade_turns_issns_back_into_urns(
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param("urn:issn:0317-8471", id="canonical"),
+        pytest.param("urn:issn:03178471", id="no_hyphen"),
+        pytest.param("urn:issn:0317%2D8471", id="percent_encoded"),
+        pytest.param("URN:ISSN:0317-8471", id="uppercase_prefix"),
+    ],
+)
+def test_downgrade_restores_the_urn_as_it_arrived(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
+    stored: str,
 ) -> None:
-    """Going back puts ISSNs in the form the older code reads."""
+    """Rolling back puts back the spelling the feed used, not a rebuilt one.
+
+    Normalizing loses which of several spellings a URN arrived in, and the
+    older release looks one up exactly as the feed wrote it. Handing it a
+    canonical URN it has never seen would strand the row all over again, so
+    the migration records what it found and the downgrade restores that.
+    """
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
     identifier_id = alembic_database.identifier(
-        identifier_type="URI", identifier="urn:issn:0317-8471"
+        identifier_type="URI", identifier=stored
     )
 
     alembic_runner.migrate_up_one()
@@ -155,4 +171,33 @@ def test_downgrade_turns_issns_back_into_urns(
 
     row = alembic_database.fetch_identifier(identifier_id)
     assert row.id == identifier_id
-    assert (row.type, row.identifier) == ("URI", "urn:issn:0317-8471")
+    assert (row.type, row.identifier) == ("URI", stored)
+
+
+def test_downgrade_leaves_an_issn_that_was_never_a_urn_alone(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+) -> None:
+    """Only what the upgrade converted is put back.
+
+    An ISSN the application stored directly never had a URN, so there is
+    nothing to restore it to, and inventing one would make up a value no feed
+    ever sent.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    urn_id = alembic_database.identifier(
+        identifier_type="URI", identifier="urn:issn:03178471"
+    )
+    issn_id = alembic_database.identifier(
+        identifier_type="ISSN", identifier="2434-561X"
+    )
+
+    alembic_runner.migrate_up_one()
+    alembic_runner.migrate_down_one()
+
+    converted = alembic_database.fetch_identifier(urn_id)
+    assert (converted.type, converted.identifier) == ("URI", "urn:issn:03178471")
+    untouched = alembic_database.fetch_identifier(issn_id)
+    assert (untouched.type, untouched.identifier) == ("ISSN", "2434-561X")
