@@ -24,9 +24,10 @@ A row is left alone, and logged, when:
 Converting is lossy. "urn:issn:03178471" and "urn:issn:0317-8471" both become
 "0317-8471", so the spelling a URN arrived in is gone. The downgrade writes
 the canonical "urn:issn:0317-8471" back, which is not always the string a feed
-sent, so a rollback can leave a row the previous release no longer finds.
-Palace's own databases hold no ISSN URNs at all, so recording every original
-spelling is not worth its weight.
+sent, so a rollback can leave a row the previous release no longer finds. That
+only reaches a database that holds ISSN URNs, spelled some way other than the
+canonical one, and then rolls this migration back. Recording every original
+spelling is not worth the machinery for that.
 
 One caveat worth knowing when this runs. Migrations here run online, while the
 previous release is still serving traffic, and that release still reads an
