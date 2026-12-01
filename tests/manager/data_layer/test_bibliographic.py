@@ -33,6 +33,7 @@ from palace.manager.sqlalchemy.model.licensing import (
     RightsStatus,
 )
 from palace.manager.sqlalchemy.model.measurement import Measurement
+from palace.manager.sqlalchemy.model.periodical import Periodical, PeriodicalVolume
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation
 from palace.manager.sqlalchemy.model.work import Work
 from tests.fixtures.database import DatabaseTransactionFixture
@@ -989,6 +990,131 @@ class TestBibliographicData:
         filtered_links = sorted(bibliographic.links, key=lambda x: x.rel)
 
         assert [link2, link5, link4, link3] == filtered_links
+
+    def _bibliographic_for_pwid(
+        self,
+        db: DatabaseTransactionFixture,
+        medium: str | None = None,
+        published: datetime.date | None = None,
+        title: str = "The Palace Review",
+        issue_position: int | float | None = None,
+        periodical_volume_id: int | None = None,
+    ) -> BibliographicData:
+        return BibliographicData(
+            data_source_name=DataSource.GUTENBERG,
+            primary_identifier_data=IdentifierData.from_identifier(db.identifier()),
+            title=title,
+            medium=medium,
+            published=published,
+            issue_position=issue_position,
+            periodical_volume_id=periodical_volume_id,
+            contributors=[
+                ContributorData(
+                    sort_name="Palace, Editors",
+                    roles=[Contributor.Role.PRIMARY_AUTHOR],
+                )
+            ],
+        )
+
+    def test_calculate_permanent_work_id_matches_the_edition(
+        self, db: DatabaseTransactionFixture
+    ):
+        # BibliographicData and Edition have to work out the same permanent
+        # work ID for the same item, whatever the medium.
+        for medium in (
+            Edition.BOOK_MEDIUM,
+            Edition.AUDIO_MEDIUM,
+            Edition.MUSIC_MEDIUM,
+            Edition.VIDEO_MEDIUM,
+            Edition.IMAGE_MEDIUM,
+            Edition.COURSEWARE_MEDIUM,
+        ):
+            bibliographic = self._bibliographic_for_pwid(db, medium=medium)
+            edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+            edition.medium = medium
+            edition.calculate_permanent_work_id()
+
+            assert (
+                bibliographic.calculate_permanent_work_id(db.session)
+                == edition.permanent_work_id
+            )
+
+        # A periodical is the one medium where BibliographicData reads more
+        # than the medium, so it is the one most likely to drift away from
+        # what Edition works out.
+        published = datetime.date(2024, 3, 1)
+        issue = self._bibliographic_for_pwid(
+            db, medium=Edition.PERIODICAL_MEDIUM, published=published
+        )
+        edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+        edition.medium = Edition.PERIODICAL_MEDIUM
+        edition.published = published
+        edition.calculate_permanent_work_id()
+
+        assert (
+            issue.calculate_permanent_work_id(db.session) == edition.permanent_work_id
+        )
+
+        # The harder case: an issue with no date at all, told apart by where it
+        # sits in its volume. Both sides have to look the volume up and name it
+        # the same way.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        undated = self._bibliographic_for_pwid(
+            db,
+            medium=Edition.PERIODICAL_MEDIUM,
+            issue_position=3,
+            periodical_volume_id=volume.id,
+        )
+        edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+        edition.medium = Edition.PERIODICAL_MEDIUM
+        edition.set_periodical(periodical, volume, issue_position=3)
+        edition.calculate_permanent_work_id()
+
+        assert (
+            undated.calculate_permanent_work_id(db.session) == edition.permanent_work_id
+        )
+
+        # And the position really did reach the ID: an issue of the same
+        # periodical with no position and no date falls back to the bare
+        # category, so the two cannot come out the same. Without this, the
+        # assertion above would hold even if both sides ignored the volume.
+        bare = self._bibliographic_for_pwid(db, medium=Edition.PERIODICAL_MEDIUM)
+        assert undated.permanent_work_id != bare.calculate_permanent_work_id(db.session)
+
+    def test_calculate_permanent_work_id_without_a_medium(
+        self, db: DatabaseTransactionFixture
+    ):
+        # With no medium we fall back to treating the item as a book, which is
+        # what this did before it looked at the medium at all.
+        no_medium = self._bibliographic_for_pwid(db, medium=None)
+        book = self._bibliographic_for_pwid(db, medium=Edition.BOOK_MEDIUM)
+
+        assert no_medium.calculate_permanent_work_id(
+            db.session
+        ) == book.calculate_permanent_work_id(db.session)
+
+    def test_calculate_permanent_work_id_for_issues_of_a_periodical(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Twelve issues of one periodical, told apart by their publication date.
+        permanent_work_ids = set()
+        for month in range(1, 13):
+            issue = self._bibliographic_for_pwid(
+                db,
+                medium=Edition.PERIODICAL_MEDIUM,
+                published=datetime.date(2024, month, 1),
+            )
+            permanent_work_ids.add(issue.calculate_permanent_work_id(db.session))
+
+        assert len(permanent_work_ids) == 12
+
+        # A periodical is not grouped with a book of the same name.
+        book = self._bibliographic_for_pwid(db, medium=Edition.BOOK_MEDIUM)
+        assert book.calculate_permanent_work_id(db.session) not in permanent_work_ids
 
     def test_associate_with_identifiers_based_on_permanent_work_id(
         self, db: DatabaseTransactionFixture
