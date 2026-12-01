@@ -1295,16 +1295,16 @@ wheels = [
 
 [[package]]
 name = "html-sanitizer"
-version = "2.7.0"
+version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "lxml" },
     { name = "lxml-html-clean" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/65/bf/0a31c65a3ff6d43e1cb2947341d00d2b3b2f17a18b63d342a97c1400c44e/html_sanitizer-2.7.0.tar.gz", hash = "sha256:ac53fe6d5297b66c736cb24102b77406fc9c58098ce70fdcb23bdbae5ae06ccb", size = 19391, upload-time = "2026-10-25T08:11:17.826Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/50/090382bdd6533fec92177c687a9a5624ef13d6b8f8c3c42b8c500c690709/html_sanitizer-2.8.0.tar.gz", hash = "sha256:78fb6991a66f3a3da97d31d1ed0a6157f9d2b959deb111f83c4908f945c1ba0a", size = 22645, upload-time = "2026-11-26T16:29:28.469Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/f0/c8a51d42ce5cf56d2530a3026a0036e3383584c8a693b4590161ed7d1c5e/html_sanitizer-2.7.0-py3-none-any.whl", hash = "sha256:d5ab846157bae7e3b723e49726695bda7f97f2882aa4a40d4a0bd401f37d84a3", size = 16715, upload-time = "2026-10-25T08:11:16.298Z" },
+    { url = "https://files.pythonhosted.org/packages/91/7b/9aa9028be1c59993af64f3da0ec3ee3f32b5abef358ee62ad505082829f3/html_sanitizer-2.8.0-py3-none-any.whl", hash = "sha256:65e0fdba2256ece713ebf595215013c2b39d128357b0a1485e542a0ffe3867c5", size = 19260, upload-time = "2026-11-26T16:29:27.496Z" },
 ]
 
 [[package]]
