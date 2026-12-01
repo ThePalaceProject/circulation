@@ -136,32 +136,22 @@ def test_a_collision_leaves_the_later_row_alone(
     assert (later.type, later.identifier) == ("URI", "urn:issn:03178471")
 
 
-@pytest.mark.parametrize(
-    "stored",
-    [
-        pytest.param("urn:issn:0317-8471", id="canonical"),
-        pytest.param("urn:issn:03178471", id="no_hyphen"),
-        pytest.param("urn:issn:0317%2D8471", id="percent_encoded"),
-        pytest.param("URN:ISSN:0317-8471", id="uppercase_prefix"),
-    ],
-)
-def test_downgrade_restores_the_urn_as_it_arrived(
+def test_downgrade_turns_issns_back_into_canonical_urns(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
-    stored: str,
 ) -> None:
-    """Rolling back puts back the spelling the feed used, not a rebuilt one.
+    """Rolling back writes the canonical URN, which is lossy.
 
-    Normalizing loses which of several spellings a URN arrived in, and the
-    older release looks one up exactly as the feed wrote it. Handing it a
-    canonical URN it has never seen would strand the row all over again, so
-    the migration records what it found and the downgrade restores that.
+    The conversion does not keep the spelling a URN arrived in, so a row that
+    came in unhyphenated goes back hyphenated. The previous release looks a
+    URN up as the feed wrote it, so it may no longer find this row. That is
+    accepted: see the note at the top of the migration.
     """
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
     identifier_id = alembic_database.identifier(
-        identifier_type="URI", identifier=stored
+        identifier_type="URI", identifier="urn:issn:03178471"
     )
 
     alembic_runner.migrate_up_one()
@@ -171,41 +161,7 @@ def test_downgrade_restores_the_urn_as_it_arrived(
 
     row = alembic_database.fetch_identifier(identifier_id)
     assert row.id == identifier_id
-    assert (row.type, row.identifier) == ("URI", stored)
-
-
-def test_downgrade_uses_the_canonical_urn_for_an_unrecorded_issn(
-    alembic_runner: MigrationContext,
-    alembic_database: AlembicDatabaseFixture,
-) -> None:
-    """An ISSN the upgrade never converted still goes back to being a URN.
-
-    An ISSN identifier can only come from parsing an ISSN URN, so one that
-    turned up after the upgrade ran came from a URN as well. Leaving it as an
-    ISSN would strand it once the older code is reading feeds again. Without a
-    record of the spelling it arrived in, the canonical URN is the best that is
-    known.
-    """
-    alembic_runner.migrate_down_to(REVISION)
-    alembic_runner.migrate_down_one()
-
-    recorded_id = alembic_database.identifier(
-        identifier_type="URI", identifier="urn:issn:03178471"
-    )
-    unrecorded_id = alembic_database.identifier(
-        identifier_type="ISSN", identifier="2434-561X"
-    )
-
-    alembic_runner.migrate_up_one()
-    alembic_runner.migrate_down_one()
-
-    # Recorded, so it gets back the exact string it arrived as.
-    recorded = alembic_database.fetch_identifier(recorded_id)
-    assert (recorded.type, recorded.identifier) == ("URI", "urn:issn:03178471")
-
-    # Not recorded, so the canonical URN is the best that can be done.
-    unrecorded = alembic_database.fetch_identifier(unrecorded_id)
-    assert (unrecorded.type, unrecorded.identifier) == ("URI", "urn:issn:2434-561X")
+    assert (row.type, row.identifier) == ("URI", "urn:issn:0317-8471")
 
 
 def test_downgrade_leaves_a_row_alone_when_its_urn_is_taken(
