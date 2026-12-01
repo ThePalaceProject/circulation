@@ -21,19 +21,12 @@ A row is left alone, and logged, when:
   between them, which is not something to do unattended in a migration. The
   log names both rows so an operator can decide.
 
-Normalizing loses the spelling the URN arrived in: "urn:issn:03178471" and
-"urn:issn:0317-8471" both become "0317-8471". The previous release looks a URN
-up exactly as the feed wrote it, so a downgrade that rebuilt the URN from the
-ISSN would hand it a key that finds nothing -- this migration's own problem,
-in reverse. So each converted row's original value is recorded, in a table of
-its own created only when there is something to record, and the downgrade puts
-back what was actually there.
-
-The downgrade turns every ISSN identifier back into a URN, not only the ones
-recorded here. An ISSN identifier can only come from parsing an ISSN URN, so
-one created after this migration ran came from a URN as well, and leaving it
-behind would strand it once the older code is reading feeds again. For those
-the canonical URN is the best that is known.
+Converting is lossy. "urn:issn:03178471" and "urn:issn:0317-8471" both become
+"0317-8471", so the spelling a URN arrived in is gone. The downgrade writes
+the canonical "urn:issn:0317-8471" back, which is not always the string a feed
+sent, so a rollback can leave a row the previous release no longer finds.
+Palace's own databases hold no ISSN URNs at all, so recording every original
+spelling is not worth its weight.
 
 One caveat worth knowing when this runs. Migrations here run online, while the
 previous release is still serving traffic, and that release still reads an
@@ -63,11 +56,6 @@ depends_on = None
 log = migration_logger(revision)
 
 ISSN_URN_PREFIX = "urn:issn:"
-
-# Where each converted row's original value is kept, so the downgrade can put
-# back the exact string rather than a rebuilt one. Named for this revision so
-# it cannot be mistaken for part of the schema.
-BACKUP_TABLE = "issn_urn_backup_6f084f28e64b"
 
 # Deliberately a copy of what palace.manager.util.issn does, rather than an
 # import of it. A migration has to keep behaving the way it did on the day it
@@ -118,12 +106,6 @@ def upgrade() -> None:
         log.info("No URI identifier holds an ISSN URN. Nothing to convert.")
         return
 
-    op.create_table(
-        BACKUP_TABLE,
-        sa.Column("identifier_id", sa.Integer, primary_key=True),
-        sa.Column("original_identifier", sa.Unicode, nullable=False),
-    )
-
     converted = 0
     unreadable: list[tuple[int, str]] = []
     collided: list[tuple[int, str, str, int]] = []
@@ -146,13 +128,6 @@ def upgrade() -> None:
             collided.append((row.id, row.identifier, issn, existing))
             continue
 
-        conn.execute(
-            sa.text(
-                f"INSERT INTO {BACKUP_TABLE} (identifier_id, original_identifier) "
-                "VALUES (:id, :original)"
-            ),
-            {"id": row.id, "original": row.identifier},
-        )
         conn.execute(
             sa.text(
                 "UPDATE identifiers SET type = 'ISSN', identifier = :issn WHERE id = :id"
@@ -178,24 +153,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     conn = op.get_bind()
 
-    had_backup = sa.inspect(conn).has_table(BACKUP_TABLE)
-    recorded: dict[int, str] = {}
-    if had_backup:
-        recorded = {
-            row.identifier_id: row.original_identifier
-            for row in conn.execute(
-                sa.text(
-                    f"SELECT identifier_id, original_identifier FROM {BACKUP_TABLE}"
-                )
-            ).fetchall()
-        }
-
-    # Every ISSN identifier has to go back, not only the ones this migration
-    # converted. The only way to get one is by parsing an ISSN URN, so a row
-    # created after the upgrade ran came from a URN too, and leaving it as an
-    # ISSN would strand it once the older code is reading feeds again. Where
-    # the original spelling was recorded we put that back exactly; otherwise
-    # the canonical URN is the best we know.
+    # Every ISSN identifier goes back to being a URN. An ISSN identifier can
+    # only come from parsing an ISSN URN, so leaving one behind would strand
+    # it once the older code is reading feeds again.
     rows = conn.execute(
         sa.text(
             "SELECT id, identifier FROM identifiers WHERE type = 'ISSN' ORDER BY id"
@@ -206,7 +166,7 @@ def downgrade() -> None:
     collided: list[tuple[int, str, int]] = []
 
     for row in rows:
-        urn = recorded.get(row.id, ISSN_URN_PREFIX + row.identifier)
+        urn = ISSN_URN_PREFIX + row.identifier
         existing = conn.execute(
             sa.text(
                 "SELECT id FROM identifiers WHERE type = 'URI' AND identifier = :value"
@@ -226,10 +186,7 @@ def downgrade() -> None:
         )
         reverted += 1
 
-    if had_backup:
-        op.drop_table(BACKUP_TABLE)
-
-    log.info(f"Put {reverted} identifier(s) back the way the URN arrived.")
+    log.info(f"Turned {reverted} ISSN identifier(s) back into URNs.")
     for identifier_id, value, other_id in collided:
         log.warning(
             f"Left identifier {identifier_id} as an ISSN: {value!r} is already "
