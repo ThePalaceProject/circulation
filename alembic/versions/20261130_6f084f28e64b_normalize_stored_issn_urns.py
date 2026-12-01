@@ -25,10 +25,15 @@ Normalizing loses the spelling the URN arrived in: "urn:issn:03178471" and
 "urn:issn:0317-8471" both become "0317-8471". The previous release looks a URN
 up exactly as the feed wrote it, so a downgrade that rebuilt the URN from the
 ISSN would hand it a key that finds nothing -- this migration's own problem,
-in reverse. So each converted row's original value is recorded, and the
-downgrade puts back what was actually there. The record is kept in a table of
-its own, created only when there is something to record and dropped on the way
-back down.
+in reverse. So each converted row's original value is recorded, in a table of
+its own created only when there is something to record, and the downgrade puts
+back what was actually there.
+
+The downgrade turns every ISSN identifier back into a URN, not only the ones
+recorded here. An ISSN identifier can only come from parsing an ISSN URN, so
+one created after this migration ran came from a URN as well, and leaving it
+behind would strand it once the older code is reading feeds again. For those
+the canonical URN is the best that is known.
 
 One caveat worth knowing when this runs. Migrations here run online, while the
 previous release is still serving traffic, and that release still reads an
@@ -122,9 +127,6 @@ def upgrade() -> None:
     converted = 0
     unreadable: list[tuple[int, str]] = []
     collided: list[tuple[int, str, str, int]] = []
-    # What this run has already taken, so that two URNs that normalize to the
-    # same ISSN collide with each other rather than with the unique index.
-    claimed: dict[str, int] = {}
 
     for row in candidates:
         # Slicing by length rather than stripping a literal, because ILIKE
@@ -140,8 +142,6 @@ def upgrade() -> None:
             ),
             {"issn": issn},
         ).scalar()
-        if existing is None and issn in claimed:
-            existing = claimed[issn]
         if existing is not None:
             collided.append((row.id, row.identifier, issn, existing))
             continue
@@ -159,7 +159,6 @@ def upgrade() -> None:
             ),
             {"issn": issn, "id": row.id},
         )
-        claimed[issn] = row.id
         converted += 1
 
     log.info(f"Converted {converted} ISSN URN(s) from URI to ISSN identifiers.")
@@ -179,33 +178,43 @@ def upgrade() -> None:
 def downgrade() -> None:
     conn = op.get_bind()
 
-    if not sa.inspect(conn).has_table(BACKUP_TABLE):
-        # The upgrade found nothing to convert, so there is nothing to undo.
-        # An ISSN identifier that was never a URN is left alone: it was not
-        # this migration's doing, and inventing a URN for it would be making
-        # up a value no feed ever sent.
-        log.info("No converted ISSN URNs were recorded. Nothing to put back.")
-        return
+    had_backup = sa.inspect(conn).has_table(BACKUP_TABLE)
+    recorded: dict[int, str] = {}
+    if had_backup:
+        recorded = {
+            row.identifier_id: row.original_identifier
+            for row in conn.execute(
+                sa.text(
+                    f"SELECT identifier_id, original_identifier FROM {BACKUP_TABLE}"
+                )
+            ).fetchall()
+        }
 
-    recorded = conn.execute(
+    # Every ISSN identifier has to go back, not only the ones this migration
+    # converted. The only way to get one is by parsing an ISSN URN, so a row
+    # created after the upgrade ran came from a URN too, and leaving it as an
+    # ISSN would strand it once the older code is reading feeds again. Where
+    # the original spelling was recorded we put that back exactly; otherwise
+    # the canonical URN is the best we know.
+    rows = conn.execute(
         sa.text(
-            f"SELECT identifier_id, original_identifier FROM {BACKUP_TABLE} "
-            "ORDER BY identifier_id"
+            "SELECT id, identifier FROM identifiers WHERE type = 'ISSN' ORDER BY id"
         )
     ).fetchall()
 
     reverted = 0
     collided: list[tuple[int, str, int]] = []
 
-    for row in recorded:
+    for row in rows:
+        urn = recorded.get(row.id, ISSN_URN_PREFIX + row.identifier)
         existing = conn.execute(
             sa.text(
                 "SELECT id FROM identifiers WHERE type = 'URI' AND identifier = :value"
             ),
-            {"value": row.original_identifier},
+            {"value": urn},
         ).scalar()
         if existing is not None:
-            collided.append((row.identifier_id, row.original_identifier, existing))
+            collided.append((row.id, urn, existing))
             continue
 
         conn.execute(
@@ -213,11 +222,12 @@ def downgrade() -> None:
                 "UPDATE identifiers SET type = 'URI', identifier = :value "
                 "WHERE id = :id AND type = 'ISSN'"
             ),
-            {"value": row.original_identifier, "id": row.identifier_id},
+            {"value": urn, "id": row.id},
         )
         reverted += 1
 
-    op.drop_table(BACKUP_TABLE)
+    if had_backup:
+        op.drop_table(BACKUP_TABLE)
 
     log.info(f"Put {reverted} identifier(s) back the way the URN arrived.")
     for identifier_id, value, other_id in collided:

@@ -174,30 +174,70 @@ def test_downgrade_restores_the_urn_as_it_arrived(
     assert (row.type, row.identifier) == ("URI", stored)
 
 
-def test_downgrade_leaves_an_issn_that_was_never_a_urn_alone(
+def test_downgrade_uses_the_canonical_urn_for_an_unrecorded_issn(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
 ) -> None:
-    """Only what the upgrade converted is put back.
+    """An ISSN the upgrade never converted still goes back to being a URN.
 
-    An ISSN the application stored directly never had a URN, so there is
-    nothing to restore it to, and inventing one would make up a value no feed
-    ever sent.
+    An ISSN identifier can only come from parsing an ISSN URN, so one that
+    turned up after the upgrade ran came from a URN as well. Leaving it as an
+    ISSN would strand it once the older code is reading feeds again. Without a
+    record of the spelling it arrived in, the canonical URN is the best that is
+    known.
     """
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
-    urn_id = alembic_database.identifier(
+    recorded_id = alembic_database.identifier(
         identifier_type="URI", identifier="urn:issn:03178471"
     )
-    issn_id = alembic_database.identifier(
+    unrecorded_id = alembic_database.identifier(
         identifier_type="ISSN", identifier="2434-561X"
     )
 
     alembic_runner.migrate_up_one()
     alembic_runner.migrate_down_one()
 
-    converted = alembic_database.fetch_identifier(urn_id)
-    assert (converted.type, converted.identifier) == ("URI", "urn:issn:03178471")
-    untouched = alembic_database.fetch_identifier(issn_id)
-    assert (untouched.type, untouched.identifier) == ("ISSN", "2434-561X")
+    # Recorded, so it gets back the exact string it arrived as.
+    recorded = alembic_database.fetch_identifier(recorded_id)
+    assert (recorded.type, recorded.identifier) == ("URI", "urn:issn:03178471")
+
+    # Not recorded, so the canonical URN is the best that can be done.
+    unrecorded = alembic_database.fetch_identifier(unrecorded_id)
+    assert (unrecorded.type, unrecorded.identifier) == ("URI", "urn:issn:2434-561X")
+
+
+def test_downgrade_leaves_a_row_alone_when_its_urn_is_taken(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+) -> None:
+    """The downgrade will not take a URN another row already holds.
+
+    The previous release keeps serving traffic while a migration runs, and it
+    still reads an ISSN URN as a URI, so it can recreate the very row this
+    migration converted. `identifiers` is unique on (type, identifier), so the
+    converted row cannot have that URN back. It stays an ISSN and is logged,
+    rather than being merged with the new row unattended.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    converted_id = alembic_database.identifier(
+        identifier_type="URI", identifier="urn:issn:0317-8471"
+    )
+
+    alembic_runner.migrate_up_one()
+    assert alembic_database.fetch_identifier(converted_id).type == "ISSN"
+
+    # The older code, still running, reads the same feed and makes the row again.
+    recreated_id = alembic_database.identifier(
+        identifier_type="URI", identifier="urn:issn:0317-8471"
+    )
+
+    alembic_runner.migrate_down_one()
+
+    converted = alembic_database.fetch_identifier(converted_id)
+    assert (converted.type, converted.identifier) == ("ISSN", "0317-8471")
+    recreated = alembic_database.fetch_identifier(recreated_id)
+    assert (recreated.type, recreated.identifier) == ("URI", "urn:issn:0317-8471")
