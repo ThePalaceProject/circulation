@@ -1,7 +1,6 @@
 import datetime
 import re
 import unicodedata
-from decimal import Decimal
 from hashlib import md5
 
 # The grouping category used for books, and for anything else we treat like a
@@ -14,7 +13,7 @@ PERIODICAL_GROUPING_CATEGORY = "periodical"
 
 def periodical_grouping_category(
     published: datetime.date | None = None,
-    issue_position: int | float | Decimal | None = None,
+    issue_position: int | float | None = None,
     volume: str | None = None,
 ) -> str:
     """Work out the grouping category for a single issue of a periodical.

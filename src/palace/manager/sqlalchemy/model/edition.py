@@ -726,7 +726,13 @@ class Edition(Base, EditionConstants):
         grouping_category = self.grouping_category_for_permanent_work_id(
             self.medium,
             published=self.published,
-            issue_position=self.issue_position,
+            # The column is double precision, but SQLAlchemy types the
+            # attribute as Decimal as well. A Decimal would spell "3.10" where
+            # the same position read back as a float spells "3.1", and the two
+            # would give the issue two different IDs, so settle on the float.
+            issue_position=(
+                float(self.issue_position) if self.issue_position is not None else None
+            ),
             volume=self.volume_for_permanent_work_id,
         )
         if not title or not grouping_category:
