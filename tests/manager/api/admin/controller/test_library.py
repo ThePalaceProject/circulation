@@ -15,6 +15,7 @@ from werkzeug import Response
 from werkzeug.datastructures import FileStorage, ImmutableMultiDict
 
 from palace.manager.api.admin.controller.library_settings import (
+    LibraryImportInfo,
     LibrarySettingsController,
 )
 from palace.manager.api.admin.exceptions import AdminNotAuthorized
@@ -1611,18 +1612,48 @@ class TestLibrarySettings:
         assert library is not None
         assert library.settings.filtered_audiences == audiences
 
+    def test_import_libraries_keeps_the_original_problem_detail(
+        self,
+        flask_app_fixture: FlaskAppFixture,
+        controller: LibrarySettingsController,
+        db: DatabaseTransactionFixture,
+    ) -> None:
+        """A failure keeps the problem detail LibrarySettings chose for it."""
+        # A bad language code raises UNKNOWN_LANGUAGE rather than the generic
+        # INVALID_CONFIGURATION_OPTION, and that distinction should survive the
+        # trip through the import.
+        library_import_info = LibraryImportInfo(
+            **self.import_library_payload(
+                name="Bad Language Library",
+                short_name="bad_language",
+                large_collection_languages=["NotALanguage"],
+            )
+        )
+
+        with flask_app_fixture.test_request_context_system_admin("/", method="POST"):
+            with pytest.raises(ProblemDetailException) as excinfo:
+                controller._import_single_library(library_import_info)
+
+        problem_detail = excinfo.value.problem_detail
+        assert problem_detail.uri == UNKNOWN_LANGUAGE.uri
+        assert problem_detail.uri != INVALID_CONFIGURATION_OPTION.uri
+        # The library is still named, so an operator can find the row at fault.
+        assert problem_detail.detail is not None
+        assert "Bad Language Library" in problem_detail.detail
+
     def test_import_libraries_reports_an_unexpected_settings_error(
         self,
         flask_app_fixture: FlaskAppFixture,
         controller: LibrarySettingsController,
         db: DatabaseTransactionFixture,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A failure that carries no problem detail still reaches the operator."""
+        """A bug is reported to the operator and logged, not quietly swallowed."""
 
-        # LibrarySettings reports validation failures as ProblemDetailExceptions,
-        # which the import unpacks. Anything else falls back to str(), which is
-        # the only thing left to show.
+        # LibrarySettings reports validation failures as ProblemDetailExceptions.
+        # Anything else is a bug on our side, so it should leave a traceback in
+        # the log rather than looking like a mistake in the operator's CSV.
         def explode(**kwargs: Any) -> None:
             raise RuntimeError("the database went away")
 
@@ -1648,6 +1679,12 @@ class TestLibrarySettings:
             assert "the database went away" in result["errors"][0]["error"]
 
         assert get_one(db.session, Library, short_name="unlucky") is None
+
+        # The broad except keeps one bug from abandoning an import of a hundred
+        # other libraries, so the log is the only place it can be noticed.
+        assert "Unexpected error" in caplog.text
+        assert "Unlucky Library" in caplog.text
+        assert "RuntimeError: the database went away" in caplog.text
 
     def test_import_libraries_mixed_success_and_errors(
         self,

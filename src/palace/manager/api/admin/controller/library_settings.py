@@ -16,6 +16,8 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from werkzeug.datastructures import FileStorage
 
+from palace.util.log import LoggerMixin
+
 from palace.manager.api.admin.announcement_list_validator import (
     AnnouncementListValidator,
 )
@@ -72,7 +74,7 @@ class LibraryImportInfo(BaseModel):
     filtered_categories: list[str] | None = None
 
 
-class LibrarySettingsController(AdminPermissionsControllerMixin):
+class LibrarySettingsController(AdminPermissionsControllerMixin, LoggerMixin):
     def __init__(self, manager: CirculationManager) -> None:
         self._db = manager._db
 
@@ -391,19 +393,34 @@ class LibrarySettingsController(AdminPermissionsControllerMixin):
         try:
             validated_settings = LibrarySettings(**settings_data)
             library.settings_dict = validated_settings.model_dump()
-        except Exception as e:
+        except ProblemDetailException as e:
             # LibrarySettings reports a validation failure as a
-            # ProblemDetailException whose `detail` says which setting was
-            # wrong and what the legal values are. str() on that exception
-            # gives only the generic title, so pull the detail out instead;
-            # it is the part an operator needs in order to fix their CSV.
-            if isinstance(e, ProblemDetailException) and e.problem_detail.detail:
-                reason = e.problem_detail.detail
-            else:
-                reason = str(e)
+            # ProblemDetailException, and it doesn't always choose
+            # INVALID_CONFIGURATION_OPTION: a bad language code raises
+            # UNKNOWN_LANGUAGE, and a missing field raises
+            # INCOMPLETE_CONFIGURATION. Keep whichever it picked, since it says
+            # more than the generic one, and add the name of the library, which
+            # is what an operator needs in order to find the row at fault.
+            reason = e.problem_detail.detail or e.problem_detail.title
+            raise ProblemDetailException(
+                problem_detail=e.problem_detail.detailed(
+                    f"Invalid settings for library '{library_import_info.name}': {reason}"
+                )
+            )
+        except Exception as e:
+            # Anything that isn't a validation failure is a bug in our code
+            # rather than a problem with this row. Each library is imported in
+            # its own savepoint, so reporting it against this one library keeps
+            # a single bug from abandoning an import of a hundred others. Log it
+            # with a traceback, though, so that it can't be mistaken for an
+            # operator's mistake and quietly ignored.
+            self.log.exception(
+                "Unexpected error applying the imported settings for library " "'%s'.",
+                library_import_info.name,
+            )
             raise ProblemDetailException(
                 problem_detail=INVALID_CONFIGURATION_OPTION.detailed(
-                    f"Invalid settings for library '{library_import_info.name}': {reason}"
+                    f"Invalid settings for library '{library_import_info.name}': {e}"
                 )
             )
 

@@ -623,7 +623,16 @@ class LibrarySettings(BaseSettings):
     @field_validator("facets_default_available")
     @classmethod
     def validate_facets_default_available(cls, value: str) -> str:
-        """Ensure the default availability filter is one of the allowed options."""
+        """Ensure the default availability filter is one of the allowed options.
+
+        Like the other validators on this model, this runs whenever a library's
+        settings are loaded, not only when they are saved or imported. A library
+        whose stored value is outside FacetConstants.AVAILABILITY_FACETS would
+        therefore start failing everywhere its settings are read, not just at
+        the point someone tries to change it. The admin interface only ever
+        offers these three values, so a stored value outside them would have to
+        come from somewhere else.
+        """
         valid_facets = set(FacetConstants.AVAILABILITY_FACETS)
         if value not in valid_facets:
             field_label = cls.get_form_field_label("facets_default_available")
