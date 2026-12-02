@@ -62,6 +62,7 @@ class LibraryImportInfo(BaseModel):
     small_collection_languages: list[str]
     facets_default_order: str
     enabled_entry_points: list[str]
+    description: str | None = None
     # A plain int, not a PositiveInt: the "greater than zero" rule belongs to
     # LibrarySettings.featured_lane_size. Checking it here as well would state
     # it twice, and a bad size would be reported as a raw pydantic error rather
@@ -258,6 +259,7 @@ class LibrarySettingsController(AdminPermissionsControllerMixin, LoggerMixin):
 
                     # The remaining fields are optional. Anything left out
                     # keeps the default that LibrarySettings defines.
+                    "description": "A library for testing",
                     "featured_lane_size": 35,
                     "facets_default_available": "now",
                     "filtered_audiences": ["Research"],
@@ -376,6 +378,10 @@ class LibrarySettingsController(AdminPermissionsControllerMixin, LoggerMixin):
         # import actually supplied, so that LibrarySettings fills in its own
         # default for anything left out.
         optional_settings: dict[str, Any] = {
+            # Named `description` in the CSV and the request, because that is
+            # what the column has always been called; the setting it feeds is
+            # `library_description`.
+            "library_description": library_import_info.description,
             "featured_lane_size": library_import_info.featured_lane_size,
             "facets_default_available": library_import_info.facets_default_available,
             "filtered_audiences": library_import_info.filtered_audiences,

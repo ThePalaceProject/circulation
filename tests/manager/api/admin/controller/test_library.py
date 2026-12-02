@@ -105,6 +105,7 @@ class TestLibrarySettings:
         small_collection_languages: list[str] | None = None,
         facets_default_order: str = "added",
         enabled_entry_points: list[str] | None = None,
+        description: str | None = None,
         featured_lane_size: int | None = None,
         facets_default_available: str | None = None,
         filtered_audiences: list[str] | None = None,
@@ -138,6 +139,7 @@ class TestLibrarySettings:
             ),
         }
         optional: dict[str, Any] = {
+            "description": description,
             "featured_lane_size": featured_lane_size,
             "facets_default_available": facets_default_available,
             "filtered_audiences": filtered_audiences,
@@ -1431,6 +1433,7 @@ class TestLibrarySettings:
         payload = self.import_library_payload(
             name="Filtered Library",
             short_name="filtered",
+            description="A library for testing",
             featured_lane_size=35,
             facets_default_available=FacetConstants.AVAILABLE_NOW,
             filtered_audiences=["Research", "Adults Only"],
@@ -1445,6 +1448,9 @@ class TestLibrarySettings:
 
         library = get_one(db.session, Library, short_name="filtered")
         assert library is not None
+        # The CSV/JSON field is called "description"; the setting it feeds is
+        # "library_description".
+        assert library.settings.library_description == "A library for testing"
         assert library.settings.featured_lane_size == 35
         assert library.settings.facets_default_available == FacetConstants.AVAILABLE_NOW
         assert library.settings.filtered_audiences == ["Research", "Adults Only"]
@@ -1470,6 +1476,7 @@ class TestLibrarySettings:
 
         library = get_one(db.session, Library, short_name="plain")
         assert library is not None
+        assert library.settings.library_description is None
         defaults = LibrarySettings.model_fields
         assert library.settings.featured_lane_size == (
             defaults["featured_lane_size"].default
