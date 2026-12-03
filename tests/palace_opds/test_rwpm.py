@@ -20,8 +20,9 @@ class TestBelongsTo:
             pytest.param("journal", SerialType.JOURNAL, id="journal"),
             pytest.param("newspaper", SerialType.NEWSPAPER, id="newspaper"),
             pytest.param("periodical", SerialType.PERIODICAL, id="periodical"),
-            # Not an RWPM term. Feeds are asked not to send it, and the ones
-            # that do are always sending us a magazine.
+            # Not an RWPM term. Feeds are asked not to send it; when they do,
+            # we read it as a magazine, the likeliest of the three kinds it
+            # could mean (N-1).
             pytest.param(
                 "schema:Periodical", SerialType.MAGAZINE, id="schema-periodical"
             ),
@@ -291,7 +292,15 @@ class TestBelongsTo:
         ],
     )
     def test_round_trip(self, data: dict[str, Any]) -> None:
-        """What we read, we write back under the key it came in on, unchanged."""
+        """
+        What we read, we write back unchanged.
+
+        Each case below is already in the form we write: the canonical key
+        spelling, and a volume where we leave the value as it came. Inputs we
+        normalise on purpose, such as the schema.org URL spellings or a number
+        sent in the volume key of its own, come back in that canonical form
+        instead and are covered by their own tests.
+        """
         belongs_to = BelongsTo.model_validate(data)
 
         serialized = belongs_to.serialize()
