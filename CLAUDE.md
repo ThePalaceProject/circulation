@@ -49,6 +49,9 @@ through mobile and web applications.
 - Whenever creating an alembic revision, always use `alembic revision` to create the revision file with the
   upgrade/downgrade stubs.
 - When creating immutable dictionaries, use `frozendict` unless directed otherwise.
+- Never call another module's private (`_`-prefixed) function. If it is needed outside the module that defines
+  it, make it public, so the source makes clear that it may be used elsewhere.
+- Use US spelling in code, comments, docstrings, commit messages, and PR text ("behavior", not "behaviour").
 
 ## Project Structure
 
@@ -219,6 +222,24 @@ tree) instead of pulling a release:
 **Run this before you open the PR, not after it merges.** Check out the release-2 drop in your working tree, point the
 script at the release-1 commit, and confirm it passes.
 
+#### Data-shape migrations
+
+A change to how a value is parsed, normalized, or stored — not just the schema — can orphan rows written by
+older code. Before changing a parser, normalizer, or identifier format:
+
+- Identify what the old code wrote and whether it can still be found after the change. (Example: a
+  `urn:issn:0317-8471` identifier that used to parse as type `URI` with the full URN as its value, and now
+  parses as type `ISSN` with value `0317-8471`. Rows in the old shape become unreachable.)
+- Write a data migration that converts existing rows, or explain in the PR description why none is possible.
+- **Querying our own environments is not sufficient evidence that no such rows exist.** Palace Manager is open
+  source and is run by other organizations whose data we cannot see. "Zero rows in our environments" is a
+  reason to expect the migration to be cheap, not a reason to skip it.
+- A one-time repair that lives only in a release's startup task is missed by any operator who skips that
+  release. Pair it with a re-runnable script.
+- Migrations run while the previous release is still serving. Consider whether old code still running
+  (watchtower / ECS `auto_restart` redeploys) could overwrite the migrated values, and say so in the PR
+  description.
+
 ## Contributing Guidelines
 
 - All new features require corresponding tests
@@ -241,6 +262,40 @@ script at the release-1 commit, and confirm it passes.
 - If given a jira ticket number (e.g. PP-123), include it in the PR title
   - Example: `Add new feature to manage book loans (PP-123)`
 
+### Branches and CI
+
+- Push feature branches to the `ThePalaceProject/circulation` repository and open PRs from there. A PR opened
+  from a personal fork does not get the Docker build or the full set of CI workflows, and will sit with red
+  checks. If a PR has already been opened from a fork, close it and re-open it from an upstream branch.
+
+### Scope of a PR
+
+- A PR contains only the changes its stated purpose requires. Unrelated improvements noticed along the way go
+  in a separate PR.
+- Do not add a public helper that nothing calls. Either use it, or leave it out. If it is deliberately landing
+  ahead of its first caller, say so in the PR description and name the follow-up, so a reviewer does not have
+  to work out whether it is dead code.
+- In a stacked series, the description must make clear which changes belong to *this* PR and which belong to
+  the PRs stacked on it.
+
+### Pull request descriptions
+
+- Before requesting review, re-read the description against the final diff, not against the plan you started
+  with. Every claim must be true of the code as pushed. Delete or rewrite anything that describes an approach
+  abandoned part way through the branch.
+- Check the description for internal consistency: if it says "two changes", list two. If a callout says
+  "there is deliberately no migration", remove every other section that discusses one.
+- Resolve every vague reference ("here", "this", "the above"). Name the file, function, or section instead.
+- Any table of numbers (query counts, timings, row counts) must explain every value a reader could find
+  surprising, including ones that did not move the way the summary implies.
+- Claims about another component's behavior must be verified in that component's source before being written
+  down, never inferred from a test fixture.
+- Only check a `Checklist` box if it is literally true. If no documentation changed, leave "I have updated the
+  documentation" unchecked, or mark it N/A.
+- Do not enable auto-merge on a PR before a human has reviewed the description.
+- When replying to a bot review comment, quote the part being responded to. Bot comments are rewritten on each
+  run, so an unquoted reference becomes unreadable later.
+
 ## Instructions for Claude
 
 **Type Annotations:**
@@ -251,18 +306,47 @@ script at the release-1 commit, and confirm it passes.
 - In the rare case a type ignore is needed, only ignore specific codes
   and add a helpful comment explaining exactly why it was needed
   - Example: `# type: ignore[code] # detailed explanation`
+- Use PEP 695 syntax for new generics (`def f[T](...)`, `class C[T]:`) rather than explicit `TypeVar`s, so
+  variance is inferred rather than declared
+- `Any` is a last resort, not a default. If a function signature is accumulating `Any`s, work out the real
+  types rather than threading `Any` through
 
 **Error Handling:**
 - Follow existing error handling patterns
 - Use custom exceptions defined in the codebase
 - Log errors with appropriate severity levels
 - Include context in error messages
+- Never catch a broad `Exception` where a specific one will do, and never let a broad handler swallow a more
+  informative exception (e.g. re-raising a generic problem detail over a `ProblemDetailException` that already
+  says what went wrong)
+- In chained or fanned-out Celery tasks, make a mid-chain failure visible to the operator, and say in the log
+  what needs rerunning
 
 **Performance:**
 - Prioritize performance optimizations
 - Use database queries efficiently (avoid N+1 problems)
 - Consider caching for expensive operations
 - Profile code when performance is critical
+
+**Behavior Changes:**
+- When a change alters observable behavior — even an improvement, even an error that becomes a success —
+  grep for every docstring, comment, and PR description claim that describes the old behavior, and update
+  them in the same commit
+- Every behavior change needs a test that exercises the *new* behavior specifically, not merely a test that
+  still passes
+- Call out, in both a code comment and the PR description, any change that newly validates, rejects, or
+  normalizes data that already exists in production, since it can start failing on pre-existing values
+- Docstrings must document every parameter and must name what is actually returned (license pools vs. titles,
+  works vs. editions)
+
+**Avoiding Drift:**
+- Never restate a filter, SQL expression, constant, or rule that is already defined in the module. Compose or
+  import the existing definition so the two cannot drift apart. Where duplication is genuinely unavoidable,
+  add a comment at both sites saying they must stay in sync
+- When two code paths differ only in which constant or ruleset they use, extract a helper parameterized on
+  that difference. A well-named helper (e.g. `_keep_known_value(value, new_value)`) usually replaces the
+  comment that would otherwise be needed
+- The same applies to repeated mock setup in tests: extract a named helper that documents the scenario once
 
 **Testing Requirements:**
 - Write unit tests for all new functions
@@ -273,11 +357,31 @@ script at the release-1 commit, and confirm it passes.
   (e.g., `TestFeed`, `TestPublication`), not after behaviors or scenarios.
   Add test methods to the appropriate existing test class rather than
   creating new classes for specific scenarios.
+- Use `@pytest.mark.parametrize` instead of a `for` loop over cases, or several asserts in sequence, so each
+  case reports its own result even when an earlier one fails. The same applies to tests that differ only in
+  their setup
+- Never assign to a fixture's attributes directly; use `patch` / `patch.object` so the value is restored and
+  cannot leak into later tests in the session
+- Never assert on SQL text generated by SQLAlchemy. Assert on results, or on query count via the
+  query-counting fixtures
+- When testing a check that short-circuits (any early `return` or `break` on first match), construct the data
+  so the loop cannot exit on the first item. Confirm the assertion would fail if the code under test were
+  removed
+- Raise a specific exception type in tests. Raising a bare `Exception` to trigger a handler locks in an
+  over-broad `except Exception`
 
 **Documentation:**
 - Add docstrings to all public functions using restructured text format
 - Add a small doc comment to private/internal functions as needed, it doesn't need to be as detailed as public functions
 - Update module-level docstrings if functionality changes
+- Comments and docstrings describe what the code does **now**. Never write what the code used to do, what bug
+  used to exist, or what an earlier revision of the branch did. That belongs in the PR description and the
+  commit message, where it stays accurate; in the codebase it is noise the day the PR merges. This applies to
+  test code as well as mainline code
+- Never reference a symbol that the same PR deletes
+- Keep comments proportionate: a few sentences, not several paragraphs. A comment that needs four paragraphs
+  usually means the code or the name is wrong
+- A comment on a migration explains what that migration does, not how the subsystem it repairs works
 
 **Environment Variables:**
 - Whenever you add, rename, remove, or change the default of an environment variable that the
