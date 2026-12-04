@@ -73,21 +73,6 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         | {role.lower(): role for role in Contributor.Role}
     )
 
-    _SERIAL_TYPE_MAPPING: frozendict[rwpm.SerialType, SerialType] = frozendict(
-        {
-            rwpm.SerialType.MAGAZINE: SerialType.MAGAZINE,
-            rwpm.SerialType.JOURNAL: SerialType.JOURNAL,
-            rwpm.SerialType.NEWSPAPER: SerialType.NEWSPAPER,
-            rwpm.SerialType.PERIODICAL: SerialType.PERIODICAL,
-        }
-    )
-    """What a kind of serial in a feed is called in our own database.
-
-    The feed models and the database have a serial type each, because
-    palace-opds does not depend on palace-manager, so the two are mapped here
-    rather than shared.
-    """
-
     def __init__(
         self,
         parse_publication: Callable[[dict[str, Any]], PublicationType],
@@ -984,11 +969,14 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         issue_position = self._issue_position(serial.position, published)
 
         return PeriodicalData(
-            serial_type=(
-                self._SERIAL_TYPE_MAPPING[serial_type]
-                if serial_type is not None
-                else None
-            ),
+            # The feed models and the database have a serial type each, because
+            # palace-opds does not depend on palace-manager, and the two hold
+            # the same values on purpose. Converting by value rather than
+            # through a mapping of our own keeps the two in step: a kind the
+            # database does not know raises a ValueError, which fails this one
+            # publication, where a missing entry in a mapping would raise a
+            # KeyError and take the whole feed page down with it.
+            serial_type=(SerialType(serial_type) if serial_type is not None else None),
             serial_type_guessed=self._serial_type_guessed(belongs_to),
             identifier=self._extract_serial_identifier(serial),
             title=str(serial.name),
