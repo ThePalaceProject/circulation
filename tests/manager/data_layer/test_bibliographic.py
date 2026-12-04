@@ -1813,6 +1813,125 @@ class TestBibliographicData:
             bibliographic._refresh_periodical_cover(db.session, periodical, coverless)
         assert statements == []
 
+    def test_apply_rebuilds_the_work_when_an_issue_gains_a_magazine(
+        self,
+        db: DatabaseTransactionFixture,
+        periodical_files_fixture: PeriodicalFilesFixture,
+    ) -> None:
+        # The three periodical columns are set here rather than copied by
+        # `_update_basic_fields`, so linking an issue to its magazine has to
+        # count as a change in its own right. A work's presentation edition is
+        # a separate row that copies those columns from its source editions,
+        # and without this an issue that gained a magazine would never trigger
+        # that copy -- leaving `Work.periodical` None for an issue that plainly
+        # has one.
+        bibliographic = _issue_from_feed(
+            periodical_files_fixture, "magazine_with_volume.json"
+        )
+        edition, _ = bibliographic.edition(db.session)
+
+        # Strip everything but the serial, so the periodical link is the only
+        # thing that could ask for the work to be rebuilt.
+        bare = bibliographic.model_copy(
+            update={
+                "title": None,
+                "subtitle": None,
+                "sort_title": None,
+                "language": None,
+                "publisher": None,
+                "published": None,
+                "imprint": None,
+                "subjects": [],
+                "contributors": [],
+                "measurements": [],
+                "links": [],
+                "circulation": None,
+            }
+        )
+
+        _, requires_presentation_update = bare.apply(db.session, edition, None)
+        assert requires_presentation_update is True
+        assert edition.periodical is not None
+
+        # Applying the same link again asks for nothing.
+        _, requires_presentation_update = bare.apply(
+            db.session,
+            edition,
+            None,
+            replace=ReplacementPolicy(even_if_not_apparently_updated=True),
+        )
+        assert requires_presentation_update is False
+
+    def test_apply_fills_in_magazine_details_a_later_issue_carries(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # A magazine is created from whichever issue arrives first, and that
+        # issue may not have carried everything.
+        issn = IdentifierData(type=Identifier.ISSN, identifier="0317-8471")
+        sparse = PeriodicalData(
+            serial_type=SerialType.MAGAZINE, identifier=issn, title="Example Weekly"
+        )
+        full = sparse.model_copy(
+            update={
+                "publisher": "Example Publishing Co.",
+                "language": "eng",
+                "title": "A name the first issue did not have",
+            }
+        )
+
+        def apply_issue(data: PeriodicalData) -> None:
+            edition = db.edition()
+            BibliographicData(
+                data_source_name=edition.data_source.name,
+                primary_identifier_data=IdentifierData.from_identifier(
+                    edition.primary_identifier
+                ),
+                periodical=data,
+            ).apply(db.session, edition, None)
+
+        apply_issue(sparse)
+        [periodical] = db.session.query(Periodical).all()
+        assert periodical.publisher is None
+        assert periodical.language is None
+
+        apply_issue(full)
+        db.session.flush()
+        assert periodical.publisher == "Example Publishing Co."
+        assert periodical.language == "eng"
+        # What was already there keeps the say: the row is shared, and the
+        # first source to say something is not overruled by the next one.
+        assert periodical.title == "Example Weekly"
+
+    def test_refresh_periodical_cover_compares_volumes_before_issues(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An issue's position counts within its volume, so it means nothing
+        # across the magazine. A magazine whose numbering restarts each volume
+        # would otherwise show the cover of issue 12 of the old volume rather
+        # than issue 1 of the new one.
+        periodical = Periodical(title="Example Science Monthly")
+        older = PeriodicalVolume(periodical=periodical, label="2025", position=2025)
+        newer = PeriodicalVolume(periodical=periodical, label="2026", position=2026)
+        db.session.add_all([periodical, older, newer])
+        bibliographic = BibliographicData(data_source_name=DataSource.GUTENBERG)
+
+        def issue(volume: PeriodicalVolume, position: float) -> Edition:
+            edition = db.edition()
+            edition.cover = Resource(
+                url=f"http://example.com/{volume.label}-{position}"
+            )
+            edition.set_periodical(periodical, volume, issue_position=position)
+            return edition
+
+        last_of_the_old_volume = issue(older, 12)
+        first_of_the_new_volume = issue(newer, 1)
+        db.session.flush()
+
+        bibliographic._refresh_periodical_cover(
+            db.session, periodical, last_of_the_old_volume
+        )
+        assert periodical.cover_id == first_of_the_new_volume.cover_id
+
     def test_apply_query_count_does_not_grow_with_the_periodical(
         self,
         db: DatabaseTransactionFixture,

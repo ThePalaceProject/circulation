@@ -785,7 +785,7 @@ class BibliographicData(BaseMutableData):
         edition: Edition,
         data_source: DataSource,
         collection: Collection | None,
-    ) -> Periodical | None:
+    ) -> tuple[Periodical | None, bool]:
         """Link this edition to the serial it is an issue of.
 
         The periodical and its volume are created the first time they are seen
@@ -798,12 +798,16 @@ class BibliographicData(BaseMutableData):
         :param collection: The collection being imported into, used only when
             reporting a serial whose kind we had to guess.
         :return: The periodical this edition is an issue of, or None if the
-            source did not say it is one.
+            source did not say it is one, and whether the edition's link
+            changed. The caller needs the second half: the three columns are
+            set here rather than copied by ``_update_basic_fields``, so without
+            it an issue that gains a magazine would leave the work's combined
+            presentation edition pointing at nothing.
         """
         data = self.periodical
         if data is None:
             # Most publications are books, so this is the usual answer.
-            return None
+            return None, False
 
         identifier = data.identifier.load(db)[0] if data.identifier else None
         sort_title = TitleProcessor.sort_title_for(data.sort_title or data.title)
@@ -816,7 +820,7 @@ class BibliographicData(BaseMutableData):
                 "another row.",
                 data_source.name,
             )
-            return None
+            return None, False
 
         periodical, is_new = Periodical.lookup(db, identifier, data_source, sort_title)
 
@@ -831,19 +835,38 @@ class BibliographicData(BaseMutableData):
                 self._report_guessed_serial_type(
                     data, identifier, data_source, collection
                 )
-        elif data.serial_type is not None and not data.serial_type_guessed:
-            # A kind the feed actually named beats one we inferred from the
-            # schema:Periodical key, whichever arrived first.
-            periodical.serial_type = data.serial_type
+        else:
+            if data.serial_type is not None and not data.serial_type_guessed:
+                # A kind the feed actually named beats one we inferred from
+                # the schema:Periodical key, whichever arrived first.
+                periodical.serial_type = data.serial_type
+
+            # A magazine is first created from whichever issue arrives first,
+            # and that issue may not have carried everything. A later issue
+            # fills in what is still missing, but never overwrites what is
+            # already there: the row is shared, and the first source to say
+            # something keeps the say. Writing only what is empty also leaves
+            # the row untouched on the ordinary re-import, which is what keeps
+            # a run's workers from queueing up on it.
+            for field, value in (
+                ("title", data.title),
+                ("sort_title", sort_title),
+                ("publisher", data.publisher),
+                ("language", data.language),
+            ):
+                if value and not getattr(periodical, field):
+                    setattr(periodical, field, value)
 
         volume = None
         if data.volume_label:
-            # A volume is named once within its periodical, so two issues of
-            # the same volume arriving at the same moment do not each create a
-            # row: the second one's insert is refused and it picks up the row
-            # the first one made. A volume with no label is never created here,
-            # which matters because the database cannot tell two of those
-            # apart.
+            # Two issues of the same volume arriving at the same moment can
+            # each create a row. `get_one_or_create` recovers from that only
+            # when the database refuses the second insert, and the unique
+            # constraint that would refuse it comes with the periodicals
+            # tables change this branch has not been restacked onto yet. A
+            # volume with no label stays exposed even then, because the
+            # database cannot tell two of those apart -- which does not reach
+            # here, since a volume is only created when the feed named one.
             volume, _ = get_one_or_create(
                 db,
                 PeriodicalVolume,
@@ -859,9 +882,14 @@ class BibliographicData(BaseMutableData):
         # which are which, but bringing them onto one scale means seeing a
         # whole volume at once, and each issue is applied in its own task.
         # That belongs in a job that runs over a finished volume.
+        link_changed = (
+            edition.periodical != periodical
+            or edition.periodical_volume != volume
+            or edition.issue_position != data.issue_position
+        )
         edition.set_periodical(periodical, volume, data.issue_position)
 
-        return periodical
+        return periodical, link_changed
 
     def _refresh_periodical_cover(
         self, db: Session, periodical: Periodical, edition: Edition
@@ -889,12 +917,17 @@ class BibliographicData(BaseMutableData):
 
         cover_id = (
             db.query(Edition.cover_id)
+            .outerjoin(
+                PeriodicalVolume,
+                Edition.periodical_volume_id == PeriodicalVolume.id,
+            )
             .filter(
                 Edition.periodical_id == periodical.id,
                 Edition.cover_id.isnot(None),
             )
             .order_by(
                 nullslast(desc(Edition.published)),
+                nullslast(desc(PeriodicalVolume.position)),
                 nullslast(desc(Edition.issue_position)),
                 desc(Edition.id),
             )
@@ -1069,7 +1102,15 @@ class BibliographicData(BaseMutableData):
         # before the edition's presentation is calculated, because the link is
         # part of how an issue is grouped with the other issues of its
         # magazine.
-        periodical = self._update_periodical(db, edition, data_source, collection)
+        periodical, periodical_changed = self._update_periodical(
+            db, edition, data_source, collection
+        )
+        if periodical_changed:
+            # The work's presentation edition is a separate row that copies
+            # these three columns from its source editions. Without this, an
+            # issue that gains a magazine would never trigger that copy, and
+            # `Work.periodical` would keep coming back None.
+            work_requires_new_presentation_edition = True
 
         # Apply edition-level updates by delegating to helper method
         edition_changed = self._update_edition_fields(db, edition, replace)
