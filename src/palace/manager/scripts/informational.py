@@ -552,7 +552,7 @@ class WhereAreMyBooksScript(CollectionInputScript):
             ).count()
             if hidden_periodicals > 0:
                 self.out(
-                    " %d periodicals are in the index but are not being shown.",
+                    " %d presentation-ready periodicals are excluded from the expected search count.",
                     hidden_periodicals,
                 )
 
