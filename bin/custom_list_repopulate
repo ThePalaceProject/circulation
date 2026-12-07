@@ -1,0 +1,14 @@
+#!/usr/bin/env python
+"""
+Mark auto-updating custom lists to be rebuilt from scratch.
+
+Auto-updating lists are refreshed incrementally, so a title that was in the
+catalogue but invisible to search when a run came round is never picked up
+afterwards. Run this once after turning periodicals on, to recover the issues
+that were imported while they were off.
+
+This only marks the lists; they are rebuilt on the next entry-update sweep.
+"""
+from palace.manager.scripts.customlist import CustomListRepopulateScript
+
+CustomListRepopulateScript().run()
