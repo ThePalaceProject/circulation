@@ -234,8 +234,8 @@ older code. Before changing a parser, normalizer, or identifier format:
 - **Querying our own environments is not sufficient evidence that no such rows exist.** Palace Manager is open
   source and is run by other organizations whose data we cannot see. "Zero rows in our environments" is a
   reason to expect the migration to be cheap, not a reason to skip it.
-- A one-time repair that lives only in a release's startup task is missed by any operator who skips that
-  release. Pair it with a re-runnable script.
+- Retain startup tasks in later releases so operators who skip a release still receive its repairs.
+  Pair a repair with a re-runnable script when it may need to run again after failure or an overwrite by old code.
 - Migrations run while the previous release is still serving. Consider whether old code still running
   (watchtower / ECS `auto_restart` redeploys) could overwrite the migrated values, and say so in the PR
   description.
