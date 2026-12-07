@@ -169,7 +169,7 @@ class TestLibrary:
         db: DatabaseTransactionFixture,
         library_fixture: LibraryFixture,
         services_fixture: ServicesFixture,
-    ):
+    ) -> None:
         # A library can have the periodicals entry point in its settings, but
         # it is not offered to patrons until periodicals are turned on. The
         # setting itself is left alone, so turning them on again brings it back.

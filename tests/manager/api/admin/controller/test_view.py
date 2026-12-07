@@ -340,7 +340,7 @@ class TestViewController:
         self,
         admin_ctrl_fixture: AdminControllerFixture,
         services_fixture: ServicesFixture,
-    ):
+    ) -> None:
         # The periodicals setting is not an admin client setting -- it decides
         # what patrons are shown -- but the admin client reads its flags from
         # this one payload, so it is added to it.
