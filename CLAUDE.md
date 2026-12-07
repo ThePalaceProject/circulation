@@ -235,8 +235,9 @@ older code. Before changing a parser, normalizer, or identifier format:
 - **Querying our own environments is not sufficient evidence that no such rows exist.** Palace Manager is open
   source and is run by other organizations whose data we cannot see. "Zero rows in our environments" is a
   reason to expect the migration to be cheap, not a reason to skip it.
-- Retain startup tasks in later releases so operators who skip a release still receive its repairs.
-  Pair a repair with a re-runnable script when it may need to run again after failure or an overwrite by old code.
+- Retain a startup task in later releases so operators who skip a release still receive its repair. Remove
+  one only under a ticket (the `TODO: Remove … (PP-NNNN)` pattern in `startup_tasks/`), and note the removal
+  in the release notes so operators upgrading from before it know to apply the repair by hand.
 - Migrations run while the previous release is still serving (see *Online migrations* above). Consider
   whether still-running N-1 code could overwrite the migrated values, and say so in the PR description.
 
