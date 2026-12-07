@@ -16,9 +16,11 @@ from palace.manager.scripts.informational import (
     WhereAreMyBooksScript,
 )
 from palace.manager.search.external_search import ExternalSearchIndex
+from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.licensing import LicensePoolStatus
 from tests.fixtures.database import DatabaseTransactionFixture
 from tests.fixtures.search import EndToEndSearchFixture
+from tests.fixtures.services import ServicesFixture
 
 
 class TestShowLibrariesScript:
@@ -351,6 +353,7 @@ class TestWhereAreMyBooksScript:
         no_delivery_mechanisms=0,
         suppressed=0,
         not_owned=0,
+        hidden_periodicals=0,
         in_search_index=0,
         **kwargs,
     ):
@@ -395,10 +398,18 @@ class TestWhereAreMyBooksScript:
                 [not_owned],
             ) == out.pop(0)
 
-        # Search engine statistics are always shown.
+        if hidden_periodicals:
+            assert (
+                " %d periodicals are in the index but are not being shown.",
+                [hidden_periodicals],
+            ) == out.pop(0)
+
+        # Search engine statistics are always shown. Periodicals that are in
+        # the index but not being shown are taken off the expected count,
+        # because a search will not return them.
         assert (
             " %d works in the search index, expected around %d.",
-            [in_search_index, presentation_ready],
+            [in_search_index, presentation_ready - hidden_periodicals],
         ) == out.pop(0)
 
     def test_no_presentation_ready_works(
@@ -481,6 +492,39 @@ class TestWhereAreMyBooksScript:
         # This search index will always claim there is one result.
         self.check_explanation(
             in_search_index=1,
+            db=db,
+            end_to_end_search_fixture=end_to_end_search_fixture,
+        )
+
+    def test_hidden_periodicals(
+        self,
+        db: DatabaseTransactionFixture,
+        end_to_end_search_fixture: EndToEndSearchFixture,
+        services_fixture: ServicesFixture,
+    ):
+        # A periodical and a book, both presentation-ready and both indexed.
+        periodical = db.work(title="A periodical", with_license_pool=True)
+        periodical.presentation_edition.medium = Edition.PERIODICAL_MEDIUM
+        db.work(title="A book", with_license_pool=True)
+        end_to_end_search_fixture.populate_search_index()
+
+        # While periodicals are off, a search does not return the periodical,
+        # so the script says why the index looks short and subtracts it from
+        # the count it expects.
+        self.check_explanation(
+            presentation_ready=2,
+            hidden_periodicals=1,
+            in_search_index=1,
+            db=db,
+            end_to_end_search_fixture=end_to_end_search_fixture,
+        )
+
+        # Turning them on needs no reindex: the same documents now come back,
+        # and neither the note nor the subtraction appears.
+        services_fixture.set_sitewide_config_option("periodicals_enabled", True)
+        self.check_explanation(
+            presentation_ready=2,
+            in_search_index=2,
             db=db,
             end_to_end_search_fixture=end_to_end_search_fixture,
         )
