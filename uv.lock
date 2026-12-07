@@ -2116,11 +2116,11 @@ wheels = [
 
 [[package]]
 name = "nameparser"
-version = "3.2.0"
+version = "3.2.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/36/b8/f9be5a761a2311e25fd7cd5efdeb57044b5356c5cb128f0df5a6f0fa1538/nameparser-3.2.0.tar.gz", hash = "sha256:bdf442a88959c60df9bb78a63697d47883fc6c1e604e7550dd37cff08dcbe7a6", size = 2228402, upload-time = "2026-11-23T01:16:40.102Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/99/662f2039c72a21630795263d803d858524fe3c2dfd1132f6dcd32f8afcf2/nameparser-3.2.1.tar.gz", hash = "sha256:9befcd6544151767f6bf84b76bb158df9dd0da5bde5e1e5a1ed1692f7eb2e339", size = 2242227, upload-time = "2026-12-01T09:37:13.15Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/8c/7e5cbd49b3c067e72d9493357beb3a3d5464780256ca8beac0b2d4330c9c/nameparser-3.2.0-py3-none-any.whl", hash = "sha256:9321a5793961cc40eca0d6f6da93621e750ac03a22252389864a41652604064f", size = 885499, upload-time = "2026-11-23T01:16:38.409Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/eb/8932439a53cf8c78ea9cf93c35786f8982f6e2d5da7b8c60ce58f99b620d/nameparser-3.2.1-py3-none-any.whl", hash = "sha256:d8e5c0e44ef0a2dd5c19cdc128ee0bd3eda0946502c005f23a22d8ea9ba6246e", size = 892319, upload-time = "2026-12-01T09:37:11.172Z" },
 ]
 
 [[package]]
