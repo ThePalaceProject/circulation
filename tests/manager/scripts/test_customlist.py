@@ -47,7 +47,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         updated = self._auto_update_list(db, "Updated")
         manual, _ = db.customlist(name="Manual", num_entries=0)
 
@@ -67,7 +67,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         # Neither of these reads only the recent part of the catalogue on its
         # next run, so neither needs marking.
         init = self._auto_update_list(db, "Init", status=CustomList.INIT)
@@ -91,7 +91,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         wanted = self._auto_update_list(db, "Wanted")
         other = self._auto_update_list(db, "Other")
 
@@ -108,7 +108,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         custom_list = self._auto_update_list(db, "Updated")
 
         output = StringIO()
@@ -124,7 +124,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         db.customlist(name="Manual", num_entries=0)
 
         output = StringIO()
@@ -139,7 +139,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         # An entry update that is partway through its batches holds this lock.
         # Writing the request anyway would lose it: the update's last batch
         # sets the status back to UPDATED without ever having seen the request.
@@ -162,7 +162,7 @@ class TestCustomListRepopulateScript:
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
         redis_fixture: RedisFixture,
-    ):
+    ) -> None:
         # A dry run checks the lock without taking it, so it reports the same
         # skip without getting in a running update's way.
         custom_list = self._auto_update_list(db, "Busy")

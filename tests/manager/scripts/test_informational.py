@@ -400,7 +400,8 @@ class TestWhereAreMyBooksScript:
 
         if hidden_periodicals:
             assert (
-                " %d periodicals are in the index but are not being shown.",
+                " %d presentation-ready periodicals are excluded from the "
+                "expected search count.",
                 [hidden_periodicals],
             ) == out.pop(0)
 
@@ -501,7 +502,7 @@ class TestWhereAreMyBooksScript:
         db: DatabaseTransactionFixture,
         end_to_end_search_fixture: EndToEndSearchFixture,
         services_fixture: ServicesFixture,
-    ):
+    ) -> None:
         # A periodical and a book, both presentation-ready and both indexed.
         periodical = db.work(title="A periodical", with_license_pool=True)
         periodical.presentation_edition.medium = Edition.PERIODICAL_MEDIUM

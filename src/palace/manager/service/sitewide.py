@@ -27,9 +27,9 @@ class SitewideConfiguration(ServiceConfiguration, LoggerMixin):
 
     # Whether periodicals are shown to patrons. Periodicals are imported and
     # indexed whatever this is set to; it only decides whether a search or a
-    # feed is allowed to return them, and whether one can be borrowed or
-    # fulfilled. Turning it on therefore takes effect without a reindex, but it
-    # is read once at startup, so it does need a restart.
+    # feed is allowed to return them, and whether the Periodicals entry point
+    # is offered. Turning it on therefore takes effect without a reindex, but
+    # it is read once at startup, so it does need a restart.
     periodicals_enabled: bool = False
 
     @model_validator(mode="before")

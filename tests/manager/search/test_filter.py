@@ -1217,7 +1217,7 @@ class TestFilter:
         # filters.
         assert chained == f1 & f2
 
-    def test_universal_base_filter(self, services_fixture: ServicesFixture):
+    def test_universal_base_filter(self, services_fixture: ServicesFixture) -> None:
         # Test the base filters that are always applied.
 
         # We only want to show works that are presentation ready. Periodicals
