@@ -1193,7 +1193,7 @@ class TestSearchErrors:
         ]
 
 
-class TestPeriodicalsFlag:
+class TestSearchPeriodicals:
     """Periodicals go into the search index whether or not they are being
     shown. Turning them on has to make them searchable straight away, without
     reindexing or reimporting anything."""

@@ -72,7 +72,7 @@ _SWEEP_LOCK_TTL = datetime.timedelta(hours=2)
 # ---------------------------------------------------------------------------
 
 
-def _entry_update_lock(
+def entry_update_lock(
     redis_client: Redis, custom_list_id: int, lock_value: str
 ) -> RedisLock:
     """Return a per-list Redis lock for the entry-update workflow."""
@@ -284,7 +284,7 @@ def update_custom_list_entries(
         task,
         custom_list_id,
         label=f"Custom list {custom_list_id} entries update",
-        lock_factory=_entry_update_lock,
+        lock_factory=entry_update_lock,
     ) as proceed:
         if not proceed:
             return

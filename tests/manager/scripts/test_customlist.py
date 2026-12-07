@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 from io import StringIO
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
+from palace.manager.celery.tasks.custom_lists import entry_update_lock
 from palace.manager.scripts.customlist import (
     CustomListEntriesSweepScript,
     CustomListRepopulateScript,
 )
 from palace.manager.sqlalchemy.model.customlist import CustomList
 from tests.fixtures.database import DatabaseTransactionFixture
+from tests.fixtures.redis import RedisFixture
 from tests.fixtures.services import ServicesFixture
 
 
@@ -43,6 +46,7 @@ class TestCustomListRepopulateScript:
         self,
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
     ):
         updated = self._auto_update_list(db, "Updated")
         manual, _ = db.customlist(name="Manual", num_entries=0)
@@ -62,6 +66,7 @@ class TestCustomListRepopulateScript:
         self,
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
     ):
         # Neither of these reads only the recent part of the catalogue on its
         # next run, so neither needs marking.
@@ -85,6 +90,7 @@ class TestCustomListRepopulateScript:
         self,
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
     ):
         wanted = self._auto_update_list(db, "Wanted")
         other = self._auto_update_list(db, "Other")
@@ -101,6 +107,7 @@ class TestCustomListRepopulateScript:
         self,
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
     ):
         custom_list = self._auto_update_list(db, "Updated")
 
@@ -116,6 +123,7 @@ class TestCustomListRepopulateScript:
         self,
         db: DatabaseTransactionFixture,
         services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
     ):
         db.customlist(name="Manual", num_entries=0)
 
@@ -125,3 +133,49 @@ class TestCustomListRepopulateScript:
         )
 
         assert output.getvalue() == "No auto-updating custom lists found.\n"
+
+    def test_a_list_being_updated_is_not_marked(
+        self,
+        db: DatabaseTransactionFixture,
+        services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
+    ):
+        # An entry update that is partway through its batches holds this lock.
+        # Writing the request anyway would lose it: the update's last batch
+        # sets the status back to UPDATED without ever having seen the request.
+        custom_list = self._auto_update_list(db, "Busy")
+        lock = entry_update_lock(redis_fixture.client, custom_list.id, str(uuid4()))
+
+        with lock.lock():
+            output = StringIO()
+            CustomListRepopulateScript(db.session).do_run(
+                db.session, cmd_args=[], output=output
+            )
+
+        assert custom_list.auto_update_status == CustomList.UPDATED
+        assert f"Could not mark list {custom_list.id}" in output.getvalue()
+        assert "Marked 0 list(s)." in output.getvalue()
+        assert "1 list(s) were being updated and were not marked." in output.getvalue()
+
+    def test_dry_run_reports_a_list_being_updated(
+        self,
+        db: DatabaseTransactionFixture,
+        services_fixture: ServicesFixture,
+        redis_fixture: RedisFixture,
+    ):
+        # A dry run checks the lock without taking it, so it reports the same
+        # skip without getting in a running update's way.
+        custom_list = self._auto_update_list(db, "Busy")
+        lock = entry_update_lock(redis_fixture.client, custom_list.id, str(uuid4()))
+
+        with lock.lock():
+            output = StringIO()
+            CustomListRepopulateScript(db.session).do_run(
+                db.session, cmd_args=["--dry-run"], output=output
+            )
+            # Taking the lock ourselves would have released theirs on exit.
+            assert lock.locked(by_us=True) is True
+
+        assert custom_list.auto_update_status == CustomList.UPDATED
+        assert "Would mark 0 list(s)." in output.getvalue()
+        assert "1 list(s) were being updated and were not marked." in output.getvalue()
