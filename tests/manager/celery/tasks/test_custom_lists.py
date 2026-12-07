@@ -13,8 +13,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from palace.manager.celery.tasks import custom_lists
 from palace.manager.celery.tasks.custom_lists import (
-    _entry_update_lock,
     _sweep_lock,
+    entry_update_lock,
 )
 from palace.manager.search.query import QueryParseException
 from palace.manager.sqlalchemy.model.customlist import CustomList, CustomListEntry
@@ -452,7 +452,7 @@ class TestUpdateCustomListEntries:
         """If another update holds the per-list lock, the task skips cleanly."""
         custom_list = _make_auto_updating_list(db, status=CustomList.INIT)
         lock_value = str(uuid4())
-        lock = _entry_update_lock(redis_fixture.client, custom_list.id, lock_value)
+        lock = entry_update_lock(redis_fixture.client, custom_list.id, lock_value)
         lock.acquire()
 
         with patch(
@@ -480,7 +480,7 @@ class TestUpdateCustomListEntries:
             custom_lists.update_custom_list_entries.delay(custom_list.id).wait()
 
         # Lock should be released; a fresh lock with any value can now be acquired.
-        fresh_lock = _entry_update_lock(redis_fixture.client, custom_list.id, "any")
+        fresh_lock = entry_update_lock(redis_fixture.client, custom_list.id, "any")
         assert not fresh_lock.locked()
 
     def test_skips_disabled_list(
@@ -558,7 +558,7 @@ class TestUpdateCustomListEntries:
             custom_lists.update_custom_list_entries.delay(custom_list.id).wait()
 
         # The per-list lock must be released so a later sweep can run.
-        lock = _entry_update_lock(redis_fixture.client, custom_list.id, str(uuid4()))
+        lock = entry_update_lock(redis_fixture.client, custom_list.id, str(uuid4()))
         assert lock.acquire() is not False
 
     @pytest.mark.parametrize(
