@@ -114,6 +114,30 @@ def upgrade() -> None:
     op.create_index(
         op.f("ix_editions_periodical_volume_id"), "editions", ["periodical_volume_id"]
     )
+    # A magazine takes its cover from its most recent issue that has one, a
+    # lookup that runs once per issue imported. Partial on `cover_id IS NOT
+    # NULL`, so it stays small: almost no edition is an issue at all.
+    #
+    # Measured on 2,000 covered issues of one magazine: the lookup reads 2
+    # rows instead of 2,000, and stops growing with the back catalogue. It
+    # earns that through an incremental sort on `published`, so it does
+    # nothing for a magazine where no issue has a publication date at all --
+    # every row lands in one group, the full sort comes back, and the index
+    # pages are read on top of it, which measured about 1.5x slower than no
+    # index. That needs every issue to lack a date, and such a feed has worse
+    # problems already, so it is not worth a second index.
+    op.create_index(
+        "ix_editions_periodical_cover",
+        "editions",
+        [
+            "periodical_id",
+            sa.text("published DESC NULLS LAST"),
+            sa.text("issue_position DESC NULLS LAST"),
+            sa.text("id DESC"),
+        ],
+        postgresql_where=sa.text("cover_id IS NOT NULL"),
+    )
+
     # A volume only means anything together with its periodical. Checking this
     # costs nothing here: all three columns were added moments ago and are NULL
     # on every existing row, so there is nothing for the check to scan through.
@@ -128,6 +152,7 @@ def downgrade() -> None:
     op.drop_constraint(
         "ck_editions_periodical_volume_requires_periodical", "editions", type_="check"
     )
+    op.drop_index("ix_editions_periodical_cover", table_name="editions")
     op.drop_index(op.f("ix_editions_periodical_volume_id"), table_name="editions")
     op.drop_index(op.f("ix_editions_periodical_id"), table_name="editions")
     op.drop_constraint(

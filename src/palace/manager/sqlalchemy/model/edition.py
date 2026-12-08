@@ -18,6 +18,7 @@ from sqlalchemy import (
     Integer,
     String,
     Unicode,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSON
 from sqlalchemy.ext.mutable import MutableDict
@@ -175,6 +176,30 @@ class Edition(Base, EditionConstants):
         CheckConstraint(
             "periodical_volume_id IS NULL OR periodical_id IS NOT NULL",
             name="ck_editions_periodical_volume_requires_periodical",
+        ),
+        # A magazine takes its cover from its most recent issue that has one.
+        # That lookup runs once per issue imported, so without an index it
+        # reads and sorts every covered issue in the magazine and the work
+        # grows with the magazine's back catalogue.
+        #
+        # Partial on `cover_id IS NOT NULL`, which keeps it small: almost no
+        # edition is an issue at all. It cannot order by the volume's
+        # position, which lives in `periodical_volumes`, so it does not remove
+        # the sort outright -- it narrows the rows to one magazine's covered
+        # issues and lets Postgres read them newest first, sorting only within
+        # a published date rather than across the whole magazine.
+        #
+        # That last part is where the saving comes from, so it does not apply
+        # to a magazine where no issue has a publication date: every row then
+        # lands in one group and the full sort comes back. See the migration
+        # for the measurements.
+        Index(
+            "ix_editions_periodical_cover",
+            "periodical_id",
+            text("published DESC NULLS LAST"),
+            text("issue_position DESC NULLS LAST"),
+            text("id DESC"),
+            postgresql_where=text("cover_id IS NOT NULL"),
         ),
     )
 
