@@ -1992,6 +1992,105 @@ class TestBibliographicData:
         db.session.flush()
         assert periodical.serial_type == SerialType.JOURNAL
 
+    def test_apply_does_not_let_a_generic_kind_replace_a_named_one(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # A feed sending the plain `periodical` key has named a kind, but the
+        # kind it named is "some sort of serial". It must not displace a
+        # magazine or a journal we already know about: one ISSN reaching us
+        # from a distributor that says `magazine` and another that says
+        # `periodical` would otherwise flip the shared row back and forth.
+        issn = IdentifierData(type=Identifier.ISSN, identifier="0317-8471")
+        magazine = PeriodicalData(
+            serial_type=SerialType.MAGAZINE,
+            identifier=issn,
+            title="Example Weekly",
+        )
+        generic = magazine.model_copy(update={"serial_type": SerialType.PERIODICAL})
+
+        for data in (magazine, generic):
+            edition = db.edition()
+            BibliographicData(
+                data_source_name=edition.data_source.name,
+                primary_identifier_data=IdentifierData.from_identifier(
+                    edition.primary_identifier
+                ),
+                periodical=data,
+            ).apply(db.session, edition, None)
+        db.session.flush()
+
+        [periodical] = db.session.query(Periodical).all()
+        assert periodical.serial_type == SerialType.MAGAZINE
+
+        # It does fill a kind we never learned, though.
+        other = PeriodicalData(
+            serial_type=SerialType.PERIODICAL,
+            identifier=IdentifierData(type=Identifier.ISSN, identifier="1234-5679"),
+            title="Example Monthly",
+        )
+        edition = db.edition()
+        BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            periodical=other,
+        ).apply(db.session, edition, None)
+        db.session.flush()
+
+        assert (
+            db.session.query(Periodical)
+            .filter(Periodical.title == "Example Monthly")
+            .one()
+            .serial_type
+            == SerialType.PERIODICAL
+        )
+
+    def test_apply_keeps_importing_when_a_volume_is_duplicated(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # Until the unique constraint on (periodical_id, label) is under this
+        # code, two issues of one volume arriving at once can each create a
+        # row. The damage has to stop there: looking the volume up must not
+        # raise, or every later issue of it would fail to import for good.
+        data = PeriodicalData(
+            serial_type=SerialType.MAGAZINE,
+            identifier=IdentifierData(type=Identifier.ISSN, identifier="0317-8471"),
+            title="Example Weekly",
+            volume_label="2026",
+            volume_position=2026,
+            issue_position=1,
+        )
+        edition = db.edition()
+        BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            periodical=data,
+        ).apply(db.session, edition, None)
+        db.session.flush()
+
+        # Forge the duplicate the missing constraint would have refused.
+        [periodical] = db.session.query(Periodical).all()
+        db.session.add(PeriodicalVolume(periodical=periodical, label="2026"))
+        db.session.flush()
+        assert db.session.query(PeriodicalVolume).count() == 2
+
+        later = db.edition()
+        BibliographicData(
+            data_source_name=later.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                later.primary_identifier
+            ),
+            periodical=data.model_copy(update={"issue_position": 2}),
+        ).apply(db.session, later, None)
+        db.session.flush()
+
+        # The issue imported, and landed on one of the two rows.
+        assert later.periodical_volume is not None
+        assert later.periodical_volume.label == "2026"
+
     def test_apply_reports_a_guessed_serial_type_once(
         self,
         db: DatabaseTransactionFixture,
@@ -2142,6 +2241,48 @@ class TestBibliographicData:
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, coverless)
         assert statements == []
+
+    def test_refresh_periodical_cover_locks_only_when_the_cover_moves(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # Working out the winner and writing it are two statements, and
+        # another issue of the same magazine can commit in between, so the
+        # magazine's row is taken before the second look. That lock is what
+        # keeps an older issue from overwriting a newer one's cover, but it
+        # also puts every issue of one magazine in a queue, so it is taken
+        # only on the rare import that actually moves the cover.
+        periodical = Periodical(title="Example Science Monthly")
+        db.session.add(periodical)
+        bibliographic = BibliographicData(data_source_name=DataSource.GUTENBERG)
+
+        first = db.edition()
+        first.published = datetime.date(2026, 11, 1)
+        first.cover = Resource(url="http://example.com/november")
+        first.set_periodical(periodical, issue_position=11)
+        db.session.flush()
+
+        with db.record_statements() as statements:
+            bibliographic._refresh_periodical_cover(db.session, periodical, first)
+            db.session.flush()
+        assert [s for s in statements if "FOR UPDATE" in s]
+        assert periodical.cover_id == first.cover_id
+
+        # Re-importing it moves nothing, so no lock is taken.
+        with db.record_statements() as statements:
+            bibliographic._refresh_periodical_cover(db.session, periodical, first)
+            db.session.flush()
+        assert [s for s in statements if "FOR UPDATE" in s] == []
+
+        # A newer issue still wins after the second look.
+        second = db.edition()
+        second.published = datetime.date(2026, 12, 1)
+        second.cover = Resource(url="http://example.com/december")
+        second.set_periodical(periodical, issue_position=12)
+        db.session.flush()
+
+        bibliographic._refresh_periodical_cover(db.session, periodical, second)
+        db.session.flush()
+        assert periodical.cover_id == second.cover_id
 
     def test_apply_rebuilds_the_work_when_an_issue_gains_a_magazine(
         self,

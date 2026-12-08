@@ -29,7 +29,11 @@ from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.identifier import Identifier
 from palace.manager.sqlalchemy.model.licensing import LicensePool, RightsStatus
-from palace.manager.sqlalchemy.model.periodical import Periodical, PeriodicalVolume
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+    SerialType,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Resource
 from palace.manager.sqlalchemy.util import get_one, get_one_or_create
 from palace.manager.util import TitleProcessor
@@ -1000,9 +1004,26 @@ class BibliographicData(BaseMutableData):
                     data, identifier, data_source, collection
                 )
         else:
-            if data.serial_type is not None and not data.serial_type_guessed:
+            if (
+                data.serial_type is not None
+                and not data.serial_type_guessed
+                and (
+                    data.serial_type != SerialType.PERIODICAL
+                    or periodical.serial_type is None
+                )
+            ):
                 # A kind the feed actually named beats one we inferred from
                 # the schema:Periodical key, whichever arrived first.
+                #
+                # PERIODICAL is the exception. A feed that sends it has named
+                # a kind, but the kind it named is "some sort of serial",
+                # which is what we store when we know the least. Letting it
+                # win would lose a magazine or a journal we already knew
+                # about -- and because the row is shared, one ISSN coming
+                # from a distributor that says `magazine` and another that
+                # says `periodical` would flip the stored kind back and forth
+                # with every issue either of them sends. So it fills an empty
+                # kind and never replaces one.
                 periodical.serial_type = data.serial_type
 
             # A magazine is first created from whichever issue arrives first,
@@ -1024,18 +1045,27 @@ class BibliographicData(BaseMutableData):
         volume = None
         if data.volume_label:
             # Two issues of the same volume arriving at the same moment can
-            # each create a row. `get_one_or_create` recovers from that only
-            # when the database refuses the second insert, and the unique
-            # constraint that would refuse it comes with the periodicals
-            # tables change this branch has not been restacked onto yet. A
-            # volume with no label stays exposed even then, because the
-            # database cannot tell two of those apart -- which does not reach
-            # here, since a volume is only created when the feed named one.
+            # each create a row, unless the database refuses the second
+            # insert. The unique constraint that refuses it is part of the
+            # periodicals tables change, which this branch is not yet stacked
+            # on top of.
+            #
+            # `interchangeable` is what we do if a duplicate gets in anyway.
+            # Without it the default is to raise, and raising here is much
+            # worse than it sounds: it would not be the import that made the
+            # duplicate that fails, but every later issue of that volume,
+            # forever, because each one looks the volume up by the same pair
+            # and finds two rows. Taking either row instead leaves the volume
+            # split across two records, which is wrong on screen but recovers
+            # on its own once the rows are merged. Once the constraint is
+            # under this code there can be no duplicate and this does
+            # nothing.
             volume, _ = get_one_or_create(
                 db,
                 PeriodicalVolume,
                 periodical=periodical,
                 label=data.volume_label,
+                on_multiple="interchangeable",
                 create_method_kwargs={"position": data.volume_position},
             )
 
@@ -1079,7 +1109,48 @@ class BibliographicData(BaseMutableData):
             # is nothing to look up.
             return
 
-        cover_id = (
+        cover_id = self._newest_issue_cover(db, periodical)
+        if cover_id is None or periodical.cover_id == cover_id:
+            return
+
+        # The cover is about to move, so from here the answer has to be right.
+        #
+        # Each issue is imported by its own task, in its own transaction, and
+        # the lock those tasks take is keyed on the issue, not the magazine.
+        # So two of them can be part-way through at once, and neither can see
+        # the other's issue yet. Both would work out a winner from what they
+        # can see, and whichever writes second would win -- which is the
+        # November issue overwriting December's cover about half the time.
+        # Nothing puts it right afterwards: an unchanged issue is skipped on
+        # re-import, so for a magazine that has stopped publishing the wrong
+        # cover is permanent.
+        #
+        # Taking the magazine's row now makes any other issue of it wait, and
+        # makes us wait for one already in flight. `populate_existing` is what
+        # makes the wait worth anything: it refreshes the row we are holding,
+        # so the second look sees what the other task committed rather than
+        # the copy we loaded before it did.
+        #
+        # This runs only on the rare import that actually moves the cover, so
+        # the usual import still takes no lock at all.
+        db.query(Periodical).filter(
+            Periodical.id == periodical.id
+        ).with_for_update().populate_existing().one()
+
+        cover_id = self._newest_issue_cover(db, periodical)
+        if cover_id is not None and periodical.cover_id != cover_id:
+            periodical.cover_id = cover_id
+
+    @staticmethod
+    def _newest_issue_cover(db: Session, periodical: Periodical) -> int | None:
+        """Find the cover of the periodical's most recent issue that has one.
+
+        :param db: Database session.
+        :param periodical: The periodical whose issues are searched.
+        :return: The resource id of the winning cover, or None if no issue of
+            this periodical has one.
+        """
+        cover_id: int | None = (
             db.query(Edition.cover_id)
             .outerjoin(
                 PeriodicalVolume,
@@ -1098,9 +1169,7 @@ class BibliographicData(BaseMutableData):
             .limit(1)
             .scalar()
         )
-
-        if cover_id is not None and periodical.cover_id != cover_id:
-            periodical.cover_id = cover_id
+        return cover_id
 
     def _update_edition_fields(
         self,
