@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections import defaultdict
-from typing import Any, Literal, Self, overload
+from typing import Any, Final, Literal, Self, overload
 
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy import and_
@@ -54,6 +54,15 @@ _BASIC_EDITION_FIELDS: list[str] = [
     "periodical_volume_id",
     "issue_position",
 ]
+
+# The three above describe one membership: this issue, of that volume, of that
+# magazine. They are read off an edition together and written together, never
+# one at a time -- see `_merge_periodical_fields`.
+_PERIODICAL_LINK_FIELDS: Final[tuple[str, ...]] = (
+    "periodical_id",
+    "periodical_volume_id",
+    "issue_position",
+)
 
 _REL_REQUIRES_NEW_PRESENTATION_EDITION: list[str] = [
     LinkRelations.IMAGE,
@@ -173,6 +182,29 @@ class BibliographicData(BaseMutableData):
             **kwargs,
         )
 
+    def _merge_periodical_fields(self, bibliographic: BibliographicData) -> None:
+        """Take the other object's periodical link, all of it or none of it.
+
+        The three fields describe one membership, so choosing between them one
+        at a time can pair one magazine with another magazine's volume: a
+        source naming only the magazine would overwrite `periodical_id` and
+        leave the volume from a source that named a different one. Nothing
+        downstream catches that -- the edition's check constraint only refuses
+        a volume with no periodical at all, not a volume of the wrong
+        periodical.
+
+        A source that does not name a periodical contributes none of the
+        three, even if it set one of the other two on its own. An issue
+        position without a magazine to read it against says nothing.
+
+        :param bibliographic: The object whose link is being merged in.
+        """
+        if bibliographic.periodical_id is None:
+            return
+        self.periodical_id = bibliographic.periodical_id
+        self.periodical_volume_id = bibliographic.periodical_volume_id
+        self.issue_position = bibliographic.issue_position
+
     @property
     def primary_author(self) -> ContributorData | None:
         primary_author = None
@@ -197,9 +229,13 @@ class BibliographicData(BaseMutableData):
 
         fields = _BASIC_EDITION_FIELDS
         for field in fields:
+            if field in _PERIODICAL_LINK_FIELDS:
+                continue
             new_value = getattr(bibliographic, field)
             if new_value is not None and new_value != "":
                 setattr(self, field, new_value)
+
+        self._merge_periodical_fields(bibliographic)
 
         new_value = getattr(bibliographic, "contributors")
         if new_value and isinstance(new_value, list):
@@ -395,6 +431,8 @@ class BibliographicData(BaseMutableData):
         fields_changed = False
         fields = _BASIC_EDITION_FIELDS + ["permanent_work_id"]
         for field in fields:
+            if field in _PERIODICAL_LINK_FIELDS:
+                continue
             old_edition_value = getattr(edition, field)
             new_bibliographic_value = getattr(self, field)
             if (
@@ -406,7 +444,39 @@ class BibliographicData(BaseMutableData):
                     new_bibliographic_value = None
                 setattr(edition, field, new_bibliographic_value)
                 fields_changed = True
+
+        if self._write_periodical_fields(edition):
+            fields_changed = True
         return fields_changed
+
+    def _write_periodical_fields(self, edition: Edition) -> bool:
+        """Put the periodical link onto the edition as a unit.
+
+        Same rule as `_merge_periodical_fields`, on the way out to an Edition:
+        all three fields or none, so the edition cannot be left holding one
+        magazine and another magazine's volume.
+
+        :param edition: Edition to update.
+        :return: True if the edition's link changed.
+        """
+        if self.periodical_id is None:
+            return False
+
+        new = (self.periodical_id, self.periodical_volume_id, self.issue_position)
+        old = (
+            edition.periodical_id,
+            edition.periodical_volume_id,
+            edition.issue_position,
+        )
+        if new == old:
+            return False
+
+        (
+            edition.periodical_id,
+            edition.periodical_volume_id,
+            edition.issue_position,
+        ) = new
+        return True
 
     def _handle_identifier_equivalencies(
         self,

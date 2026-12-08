@@ -33,6 +33,10 @@ from palace.manager.sqlalchemy.model.licensing import (
     RightsStatus,
 )
 from palace.manager.sqlalchemy.model.measurement import Measurement
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation
 from palace.manager.sqlalchemy.model.work import Work
 from tests.fixtures.database import DatabaseTransactionFixture
@@ -492,6 +496,76 @@ class TestBibliographicData:
         edition.series_position = 0
         bibliographic = BibliographicData.from_edition(edition)
         assert edition.series_position == bibliographic.series_position
+
+    def test_update_takes_the_periodical_link_whole(self) -> None:
+        # The three periodical fields describe one membership, so a source
+        # that names a magazine brings its own volume with it. Choosing them
+        # one at a time would leave one magazine paired with another's volume.
+        first = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=1,
+            periodical_volume_id=10,
+            issue_position=3,
+        )
+        second = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=2,
+        )
+
+        first.update(second)
+
+        assert first.periodical_id == 2
+        # Magazine 1's volume did not survive onto magazine 2.
+        assert first.periodical_volume_id is None
+        assert first.issue_position is None
+
+    def test_update_ignores_a_periodical_link_with_no_periodical(self) -> None:
+        # A source that does not name a magazine contributes none of the
+        # three, even when it set one of the others on its own.
+        first = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=1,
+            periodical_volume_id=10,
+            issue_position=3,
+        )
+        second = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            issue_position=99,
+        )
+
+        first.update(second)
+
+        assert first.periodical_id == 1
+        assert first.periodical_volume_id == 10
+        assert first.issue_position == 3
+
+    def test_apply_takes_the_periodical_link_whole(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The same rule on the way out to an Edition.
+        periodical = Periodical(title="The Palace Review")
+        other = Periodical(title="The Palace Quarterly")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, other, volume])
+        db.session.flush()
+
+        edition = db.edition()
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            periodical_id=other.id,
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id == other.id
+        # The first magazine's volume did not come along.
+        assert edition.periodical_volume_id is None
+        assert edition.issue_position is None
 
     def test_update(self, db: DatabaseTransactionFixture):
         # Tests that BibliographicData.update correctly prefers new fields to old, unless
