@@ -40,31 +40,38 @@ def test_issn_urns_become_issn_identifiers(
 
 
 @pytest.mark.parametrize(
-    "stored",
+    "identifier_type,stored",
     [
-        pytest.param("urn:issn:nonsense", id="not_an_issn"),
-        pytest.param("urn:issn:0317-8470", id="bad_check_character"),
-        pytest.param("urn:issn:0317-847", id="too_short"),
+        pytest.param("URI", "urn:issn:nonsense", id="urn_not_an_issn"),
+        pytest.param("URI", "urn:issn:0317-8470", id="urn_bad_check_character"),
+        pytest.param("URI", "urn:issn:0317-847", id="urn_too_short"),
+        pytest.param("ISSN", "nonsense", id="issn_row_not_an_issn"),
+        pytest.param("ISSN", "0317-8470", id="issn_row_bad_check_character"),
     ],
 )
-def test_an_unreadable_issn_urn_is_left_alone(
+def test_an_unreadable_issn_is_left_alone(
     alembic_runner: MigrationContext,
     alembic_database: AlembicDatabaseFixture,
+    identifier_type: str,
     stored: str,
 ) -> None:
-    """A URN we cannot read as an ISSN stays exactly as it was."""
+    """A value we cannot read as an ISSN stays exactly as it was.
+
+    This covers both routes in: a URI row holding a URN, and a row already
+    stored as an ISSN whose value never was one. Neither can be converted to
+    anything, so both are left for a person, with the log saying what to do.
+    """
     alembic_runner.migrate_down_to(REVISION)
     alembic_runner.migrate_down_one()
 
     identifier_id = alembic_database.identifier(
-        identifier_type="URI", identifier=stored
+        identifier_type=identifier_type, identifier=stored
     )
 
     alembic_runner.migrate_up_one()
 
     row = alembic_database.fetch_identifier(identifier_id)
-    assert row.type == "URI"
-    assert row.identifier == stored
+    assert (row.type, row.identifier) == (identifier_type, stored)
 
 
 @pytest.mark.parametrize(
@@ -197,3 +204,118 @@ def test_downgrade_leaves_a_row_alone_when_its_urn_is_taken(
     assert (converted.type, converted.identifier) == ("ISSN", "0317-8471")
     recreated = alembic_database.fetch_identifier(recreated_id)
     assert (recreated.type, recreated.identifier) == ("URI", "urn:issn:0317-8471")
+
+
+@pytest.mark.parametrize(
+    "stored,expected",
+    [
+        pytest.param("03178471", "0317-8471", id="no_hyphen"),
+        pytest.param("2434-561x", "2434-561X", id="lowercase_x"),
+        pytest.param(" 0317-8471 ", "0317-8471", id="surrounding_space"),
+    ],
+)
+def test_non_canonical_issn_identifiers_are_normalized(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+    stored: str,
+    expected: str,
+) -> None:
+    """An ISSN stored some other way is rewritten in place.
+
+    `urn:librarysimplified.org/terms/id/ISSN/03178471` was split by the URN
+    parser and stored verbatim, so these rows are already type ISSN but hold a
+    value this release would never look up.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    identifier_id = alembic_database.identifier(
+        identifier_type="ISSN", identifier=stored
+    )
+
+    alembic_runner.migrate_up_one()
+
+    row = alembic_database.fetch_identifier(identifier_id)
+    # The same row, so everything attached to it survives.
+    assert row.id == identifier_id
+    assert (row.type, row.identifier) == ("ISSN", expected)
+
+
+def test_an_existing_issn_row_wins_a_collision_with_a_urn(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+) -> None:
+    """When both spellings are present, the row that was already an ISSN keeps it.
+
+    ISSN rows are normalized before the URNs are converted, deliberately. The
+    older row is the one with history attached, and it is also the one the
+    previous release can still read after a rollback.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    issn_id = alembic_database.identifier(identifier_type="ISSN", identifier="03178471")
+    urn_id = alembic_database.identifier(
+        identifier_type="URI", identifier="urn:issn:0317-8471"
+    )
+
+    alembic_runner.migrate_up_one()
+
+    issn_row = alembic_database.fetch_identifier(issn_id)
+    assert (issn_row.type, issn_row.identifier) == ("ISSN", "0317-8471")
+    # Left as it was, so nothing attached to it is lost.
+    urn_row = alembic_database.fetch_identifier(urn_id)
+    assert (urn_row.type, urn_row.identifier) == ("URI", "urn:issn:0317-8471")
+
+
+def test_downgrade_only_puts_back_the_rows_it_converted(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+) -> None:
+    """A row that was an ISSN before the upgrade stays one after the rollback.
+
+    The previous release reads such a row perfectly well, through the URN
+    parser, so turning it into a URI would strand it. Only the rows this
+    migration converted from a URI go back, which is what the record of
+    converted ids is for.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    converted_id = alembic_database.identifier(
+        identifier_type="URI", identifier="urn:issn:0317-8471"
+    )
+    always_issn_id = alembic_database.identifier(
+        identifier_type="ISSN", identifier="2434561X"
+    )
+
+    alembic_runner.migrate_up_one()
+    alembic_runner.migrate_down_one()
+
+    converted = alembic_database.fetch_identifier(converted_id)
+    assert (converted.type, converted.identifier) == ("URI", "urn:issn:0317-8471")
+    always_issn = alembic_database.fetch_identifier(always_issn_id)
+    assert (always_issn.type, always_issn.identifier) == ("ISSN", "2434-561X")
+
+
+def test_downgrade_does_nothing_when_no_urn_was_converted(
+    alembic_runner: MigrationContext,
+    alembic_database: AlembicDatabaseFixture,
+) -> None:
+    """With nothing to put back, the rollback is a no-op rather than an error.
+
+    Nothing is recorded when nothing is converted, so the downgrade has no
+    table to read and must cope with that.
+    """
+    alembic_runner.migrate_down_to(REVISION)
+    alembic_runner.migrate_down_one()
+
+    identifier_id = alembic_database.identifier(
+        identifier_type="ISBN", identifier="9780306406157"
+    )
+
+    alembic_runner.migrate_up_one()
+    alembic_runner.migrate_down_one()
+
+    row = alembic_database.fetch_identifier(identifier_id)
+    assert (row.type, row.identifier) == ("ISBN", "9780306406157")
