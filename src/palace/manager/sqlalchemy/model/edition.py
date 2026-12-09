@@ -136,9 +136,7 @@ class Edition(Base, EditionConstants):
     # They are separate from `series` and `series_position` above, which
     # are left alone: a book that is part of a series is not a serial, and
     # nothing about those two columns changes.
-    periodical_id = Column(
-        Integer, ForeignKey("periodicals.id"), index=True, nullable=True
-    )
+    periodical_id = Column(Integer, ForeignKey("periodicals.id"), nullable=True)
     periodical: Mapped[Periodical | None] = relationship(
         "Periodical", back_populates="editions"
     )
@@ -146,7 +144,6 @@ class Edition(Base, EditionConstants):
     periodical_volume_id = Column(
         Integer,
         ForeignKey("periodical_volumes.id"),
-        index=True,
         nullable=True,
     )
     periodical_volume: Mapped[PeriodicalVolume | None] = relationship(
@@ -177,17 +174,39 @@ class Edition(Base, EditionConstants):
             "periodical_volume_id IS NULL OR periodical_id IS NOT NULL",
             name="ck_editions_periodical_volume_requires_periodical",
         ),
+        # Both of these are partial on the column being set. Every lookup
+        # through them is for a particular magazine or volume, so the rows
+        # where the column is NULL can never be returned, and on this table
+        # that is nearly every row: `editions` is overwhelmingly books, which
+        # belong to no periodical. A plain index would carry an entry per book
+        # for no reader, and building it would read and write the whole table
+        # during the migration.
+        Index(
+            "ix_editions_periodical_id",
+            "periodical_id",
+            postgresql_where=text("periodical_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_editions_periodical_volume_id",
+            "periodical_volume_id",
+            postgresql_where=text("periodical_volume_id IS NOT NULL"),
+        ),
         # A magazine takes its cover from its most recent issue that has one.
         # That lookup runs once per issue imported, so without an index it
         # reads and sorts every covered issue in the magazine and the work
         # grows with the magazine's back catalogue.
         #
-        # Partial on `cover_id IS NOT NULL`, which keeps it small: almost no
-        # edition is an issue at all. It cannot order by the volume's
-        # position, which lives in `periodical_volumes`, so it does not remove
-        # the sort outright -- it narrows the rows to one magazine's covered
-        # issues and lets Postgres read them newest first, sorting only within
-        # a published date rather than across the whole magazine.
+        # Partial on both `periodical_id IS NOT NULL` and `cover_id IS NOT
+        # NULL`, which keeps it to the rows the lookup can ever return:
+        # covered issues of a magazine. The `periodical_id` half is what makes
+        # it small -- almost no edition is an issue at all, while a great many
+        # ordinary books have covers.
+        #
+        # It cannot order by the volume's position, which lives in
+        # `periodical_volumes`, so it does not remove the sort outright -- it
+        # narrows the rows to one magazine's covered issues and lets Postgres
+        # read them newest first, sorting only within a published date rather
+        # than across the whole magazine.
         #
         # That last part is where the saving comes from, so it does not apply
         # to a magazine where no issue has a publication date: every row then
@@ -199,7 +218,7 @@ class Edition(Base, EditionConstants):
             text("published DESC NULLS LAST"),
             text("issue_position DESC NULLS LAST"),
             text("id DESC"),
-            postgresql_where=text("cover_id IS NOT NULL"),
+            postgresql_where=text("periodical_id IS NOT NULL AND cover_id IS NOT NULL"),
         ),
     )
 

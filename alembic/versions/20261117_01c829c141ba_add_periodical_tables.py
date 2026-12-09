@@ -1,7 +1,7 @@
 """Add periodical tables
 
 Revision ID: 01c829c141ba
-Revises: 5ca948100902
+Revises: 6f084f28e64b
 Create Date: 2026-11-17 17:09:11.137683+00:00
 
 """
@@ -91,17 +91,47 @@ def upgrade() -> None:
         sa.UniqueConstraint("periodical_id", "label"),
     )
 
+    # Everything below touches `editions`, which is large and busy, and this
+    # migration runs while the previous release is still serving requests, so
+    # the aim for the rest of this function is to read the table as few times
+    # as possible and to hold as weak a lock as possible while doing it. The
+    # column adds and the constraints manage not to read it at all; the three
+    # index builds at the end cannot, and that is the one blocking step. Each
+    # choice below says which of the two it is buying.
+    #
+    # Adding a nullable column with no default is metadata only: Postgres
+    # writes the new column into the catalog and leaves the rows alone. It
+    # takes ACCESS EXCLUSIVE to do it, but only for an instant -- as long as
+    # the transaction it is in stays short, which is why the slow work further
+    # down is moved out of this transaction entirely.
     op.add_column("editions", sa.Column("periodical_id", sa.Integer(), nullable=True))
     op.add_column(
         "editions", sa.Column("periodical_volume_id", sa.Integer(), nullable=True)
     )
     op.add_column("editions", sa.Column("issue_position", sa.Float(), nullable=True))
+
+    # The foreign keys and the check are added NOT VALID, which is what keeps
+    # them in that short transaction. Adding a constraint normally makes
+    # Postgres read every existing row to prove it passes, holding the table
+    # the whole time. NOT VALID skips that read; the constraint is still
+    # enforced on every row inserted or updated from here on, which is all we
+    # need it for.
+    #
+    # They stay NOT VALID. The three columns were created a moment ago and are
+    # NULL on every existing row, so the rows the scan would check cannot
+    # fail: there is no bad data for it to find. VALIDATE CONSTRAINT later
+    # would read the whole table to confirm that and mark them valid, which
+    # buys only the planner's right to assume they hold -- nothing here asks
+    # it to. If a future change wants them validated, that is its own
+    # migration, and it can take the scan under a lock that does not block
+    # readers or writers.
     op.create_foreign_key(
         "editions_periodical_id_fkey",
         "editions",
         "periodicals",
         ["periodical_id"],
         ["id"],
+        postgresql_not_valid=True,
     )
     op.create_foreign_key(
         "editions_periodical_volume_id_fkey",
@@ -109,14 +139,63 @@ def upgrade() -> None:
         "periodical_volumes",
         ["periodical_volume_id"],
         ["id"],
+        postgresql_not_valid=True,
     )
-    op.create_index(op.f("ix_editions_periodical_id"), "editions", ["periodical_id"])
+    # A volume only means anything together with its periodical.
+    op.create_check_constraint(
+        "ck_editions_periodical_volume_requires_periodical",
+        "editions",
+        "periodical_volume_id IS NULL OR periodical_id IS NOT NULL",
+        postgresql_not_valid=True,
+    )
+
+    # The three indexes are the only part of this migration that reads all of
+    # `editions`, and a plain CREATE INDEX holds SHARE while it does: readers
+    # go through, writers wait. That is the one blocking step left here.
+    #
+    # They are *not* built CONCURRENTLY, which would avoid that wait, because
+    # CREATE INDEX CONCURRENTLY cannot run in this migration. It has to run
+    # outside a transaction, and it waits for every transaction already open
+    # anywhere in the database before it finishes. Migrations here run from
+    # `InstanceInitializationScript`, under the `LOCK_ID_DB_INIT` advisory
+    # lock, and every other instance starting at the same moment is sitting
+    # in `SELECT pg_advisory_lock(...)` waiting for that lock -- an open
+    # transaction that cannot end until this migration ends. The index build
+    # waits for them, they wait for it, and nothing in Postgres breaks the
+    # tie: it is not a lock cycle, so the deadlock detector does not see it.
+    # `tests/migration/test_instance_init_script.py::test_locking` starts
+    # three instances at once and hangs on exactly this.
+    #
+    # Measured on PostgreSQL 16 against a 50,000-row `editions`: with no other
+    # session connected the concurrent build finishes in 0.07s; with one
+    # backend blocked in `pg_advisory_lock`, or merely idle inside a
+    # transaction, it never finishes, and cancelling it leaves an invalid
+    # index behind. Making this concurrent needs the migration to run
+    # somewhere other than under the startup lock, which is a deployment
+    # change and not this migration's to make.
+    #
+    # What is left is keeping the scan as short as it can be. All three
+    # indexes are partial on the column being set: lookups through them are
+    # always for a particular magazine or volume, so rows where it is NULL can
+    # never be returned, and on this table that is nearly every row -- almost
+    # no edition is an issue of anything. Postgres still walks the heap once
+    # per index, but it writes an entry only for the handful of rows that are
+    # issues, so each index stays small and the write side of the build is
+    # close to nothing.
     op.create_index(
-        op.f("ix_editions_periodical_volume_id"), "editions", ["periodical_volume_id"]
+        op.f("ix_editions_periodical_id"),
+        "editions",
+        ["periodical_id"],
+        postgresql_where=sa.text("periodical_id IS NOT NULL"),
+    )
+    op.create_index(
+        op.f("ix_editions_periodical_volume_id"),
+        "editions",
+        ["periodical_volume_id"],
+        postgresql_where=sa.text("periodical_volume_id IS NOT NULL"),
     )
     # A magazine takes its cover from its most recent issue that has one, a
-    # lookup that runs once per issue imported. Partial on `cover_id IS NOT
-    # NULL`, so it stays small: almost no edition is an issue at all.
+    # lookup that runs once per issue imported.
     #
     # Measured on 2,000 covered issues of one magazine: the lookup reads 2
     # rows instead of 2,000, and stops growing with the back catalogue. It
@@ -135,26 +214,22 @@ def upgrade() -> None:
             sa.text("issue_position DESC NULLS LAST"),
             sa.text("id DESC"),
         ],
-        postgresql_where=sa.text("cover_id IS NOT NULL"),
-    )
-
-    # A volume only means anything together with its periodical. Checking this
-    # costs nothing here: all three columns were added moments ago and are NULL
-    # on every existing row, so there is nothing for the check to scan through.
-    op.create_check_constraint(
-        "ck_editions_periodical_volume_requires_periodical",
-        "editions",
-        "periodical_volume_id IS NULL OR periodical_id IS NOT NULL",
+        postgresql_where=sa.text("periodical_id IS NOT NULL AND cover_id IS NOT NULL"),
     )
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "ck_editions_periodical_volume_requires_periodical", "editions", type_="check"
-    )
+    # Dropped plainly rather than concurrently, for the reason given against
+    # the index builds in `upgrade`: DROP INDEX CONCURRENTLY has the same two
+    # requirements, no transaction and no other transaction open, and this
+    # runs under the startup advisory lock where neither holds.
     op.drop_index("ix_editions_periodical_cover", table_name="editions")
     op.drop_index(op.f("ix_editions_periodical_volume_id"), table_name="editions")
     op.drop_index(op.f("ix_editions_periodical_id"), table_name="editions")
+
+    op.drop_constraint(
+        "ck_editions_periodical_volume_requires_periodical", "editions", type_="check"
+    )
     op.drop_constraint(
         "editions_periodical_volume_id_fkey", "editions", type_="foreignkey"
     )
