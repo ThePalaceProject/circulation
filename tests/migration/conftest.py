@@ -300,19 +300,6 @@ class AlembicDatabaseFixture:
         assert isinstance(data_source.id, int)
         return data_source.id
 
-    def fetch_identifier(self, identifier_id: int) -> Row:
-        """Fetch an identifier row by its database ID.
-
-        :param identifier_id: The ID of the identifier to fetch.
-        :return: The matching identifier row.
-        """
-        with self._engine.begin() as connection:
-            result = connection.execute(
-                text("SELECT * FROM identifiers WHERE id = :id"),
-                {"id": identifier_id},
-            )
-            return result.one()
-
     def identifier(
         self,
         identifier_type: str = "ISBN",
