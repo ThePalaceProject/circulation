@@ -1,7 +1,7 @@
 """Add periodical tables
 
 Revision ID: 01c829c141ba
-Revises: 6f084f28e64b
+Revises: 5ca948100902
 Create Date: 2026-11-17 17:09:11.137683+00:00
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "01c829c141ba"
-down_revision = "6f084f28e64b"
+down_revision = "5ca948100902"
 branch_labels = None
 depends_on = None
 
