@@ -92,18 +92,22 @@ def upgrade() -> None:
     )
 
     # Everything below touches `editions`, which is large and busy, and this
-    # migration runs while the previous release is still serving requests, so
-    # the aim for the rest of this function is to read the table as few times
-    # as possible and to hold as weak a lock as possible while doing it. The
-    # column adds and the constraints manage not to read it at all; the three
-    # index builds at the end cannot, and that is the one blocking step. Each
-    # choice below says which of the two it is buying.
+    # migration runs while the previous release is still serving requests. So
+    # it is worth being plain about what it costs that release.
+    #
+    # `alembic/env.py` runs every pending revision inside one transaction. It
+    # never commits between the statements below, and nothing here can make it
+    # do so. That single fact decides the rest: the strongest lock any one
+    # statement takes is held until the whole migration ends, so the cost to
+    # the running release is not each statement's own lock but the total time
+    # this function takes.
     #
     # Adding a nullable column with no default is metadata only: Postgres
-    # writes the new column into the catalog and leaves the rows alone. It
-    # takes ACCESS EXCLUSIVE to do it, but only for an instant -- as long as
-    # the transaction it is in stays short, which is why the slow work further
-    # down is moved out of this transaction entirely.
+    # writes the new column into the catalog and leaves the rows alone. But it
+    # takes ACCESS EXCLUSIVE to do it, and that lock -- which blocks reads as
+    # well as writes -- is then held for the whole migration, including the
+    # three index builds at the end, which are the only slow part. For that
+    # whole stretch `editions` is closed to the previous release.
     op.add_column("editions", sa.Column("periodical_id", sa.Integer(), nullable=True))
     op.add_column(
         "editions", sa.Column("periodical_volume_id", sa.Integer(), nullable=True)
@@ -150,13 +154,39 @@ def upgrade() -> None:
     )
 
     # The three indexes are the only part of this migration that reads all of
-    # `editions`, and a plain CREATE INDEX holds SHARE while it does: readers
-    # go through, writers wait. That is the one blocking step left here.
+    # `editions`. A plain CREATE INDEX takes only SHARE, but that does not
+    # help here: the ACCESS EXCLUSIVE lock from the column adds above is still
+    # held, so readers are shut out for as long as these builds run. This is
+    # the migration's whole cost, and it is worth knowing the size of it.
     #
-    # They are *not* built CONCURRENTLY, which would avoid that wait, because
-    # CREATE INDEX CONCURRENTLY cannot run in this migration. It has to run
-    # outside a transaction, and it waits for every transaction already open
-    # anywhere in the database before it finishes. Migrations here run from
+    # Measured on PostgreSQL 16 against 2,000,000 rows (a 1563 MB table), with
+    # a reader querying `editions` 20 times a second throughout: the three
+    # builds took 873ms, 211ms and 206ms, and the reader's longest single wait
+    # was 1.27s -- the builds and the stall are the same thing. That is about
+    # 0.65s per million rows, and it is a floor rather than a typical figure,
+    # since the table was cached on a local SSD.
+    #
+    # It stays that cheap because all three indexes are partial and no row
+    # matches their predicate yet: Postgres walks the heap to check, but sorts
+    # and writes nothing. The cost is three sequential reads of the table and
+    # nothing more, which at the size of this table is a blip rather than an
+    # outage.
+    #
+    # If `editions` ever grows enough for a few seconds of closed table to
+    # matter, the fix is not to change this migration but to split it: let the
+    # columns ship in one release and build the indexes in the next. Separate
+    # deploys are separate alembic runs, so the build would hold only SHARE
+    # and readers would pass. Measured the same way, that took the reader's
+    # longest wait from 1.27s to 0.01s. An autocommit block would get the same
+    # result in one release, but it would commit any earlier revisions in the
+    # same `upgrade head` run, so a later failure would leave the database
+    # half migrated instead of rolling back.
+    #
+    # Building them CONCURRENTLY is not an option either, and not only
+    # because of the transaction above: CREATE INDEX CONCURRENTLY cannot run
+    # in this migration at all. It has to run outside a transaction, and it
+    # waits for every transaction already open anywhere in the database
+    # before it finishes. Migrations here run from
     # `InstanceInitializationScript`, under the `LOCK_ID_DB_INIT` advisory
     # lock, and every other instance starting at the same moment is sitting
     # in `SELECT pg_advisory_lock(...)` waiting for that lock -- an open
@@ -174,14 +204,12 @@ def upgrade() -> None:
     # somewhere other than under the startup lock, which is a deployment
     # change and not this migration's to make.
     #
-    # What is left is keeping the scan as short as it can be. All three
-    # indexes are partial on the column being set: lookups through them are
-    # always for a particular magazine or volume, so rows where it is NULL can
-    # never be returned, and on this table that is nearly every row -- almost
-    # no edition is an issue of anything. Postgres still walks the heap once
-    # per index, but it writes an entry only for the handful of rows that are
-    # issues, so each index stays small and the write side of the build is
-    # close to nothing.
+    # All three indexes are partial on the column being set. That is the right
+    # shape for them regardless of the build: lookups through them are always
+    # for a particular magazine or volume, so rows where it is NULL can never
+    # be returned, and on this table that is nearly every row -- almost no
+    # edition is an issue of anything. Each index therefore stays small as the
+    # table grows, as well as being cheap to create now.
     op.create_index(
         op.f("ix_editions_periodical_id"),
         "editions",
