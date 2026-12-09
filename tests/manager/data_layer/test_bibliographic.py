@@ -23,6 +23,7 @@ from palace.manager.data_layer.link import LinkData
 from palace.manager.data_layer.measurement import MeasurementData
 from palace.manager.data_layer.policy.replacement import ReplacementPolicy
 from palace.manager.data_layer.subject import SubjectData
+from palace.manager.sqlalchemy.constants import DataSourceConstants
 from palace.manager.sqlalchemy.model.classification import Subject
 from palace.manager.sqlalchemy.model.contributor import Contributor
 from palace.manager.sqlalchemy.model.datasource import DataSource
@@ -564,6 +565,63 @@ class TestBibliographicData:
 
         assert edition.periodical_id == other.id
         # The first magazine's volume did not come along.
+        assert edition.periodical_volume_id is None
+        assert edition.issue_position is None
+
+    def test_apply_leaves_a_periodical_link_alone_when_no_periodical_is_named(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An ordinary import describes part of a title. Saying nothing about
+        # magazines is not the same as saying this is not an issue of one, so
+        # the existing link stays.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        edition = db.edition()
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            title="A new title from a feed that knows nothing of magazines",
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id == periodical.id
+        assert edition.periodical_volume_id == volume.id
+        assert edition.issue_position == 3
+
+    def test_apply_clears_a_periodical_link_for_a_combined_presentation_edition(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The combined presentation edition has already merged every source,
+        # so naming no magazine there means no source names one. The link is
+        # cleared rather than left standing.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        edition = db.edition(
+            data_source_name=DataSourceConstants.PRESENTATION_EDITION,
+        )
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=DataSourceConstants.PRESENTATION_EDITION,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id is None
         assert edition.periodical_volume_id is None
         assert edition.issue_position is None
 

@@ -1127,6 +1127,43 @@ class TestLicensePool:
         assert presentation.periodical_volume == volume
         assert presentation.issue_position == 3
 
+    def test_set_presentation_edition_drops_a_removed_periodical_link(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The combined presentation edition is reused rather than rebuilt from
+        # nothing, so when the last source edition stops claiming a magazine
+        # the old link has to be taken off it. Otherwise `Work.periodical`
+        # keeps reporting a magazine the issue no longer belongs to.
+        od, pool = db.edition(
+            data_source_name=DataSource.OVERDRIVE, with_license_pool=True
+        )
+        mw = db.edition(
+            data_source_name=DataSource.METADATA_WRANGLER, with_license_pool=False
+        )
+        mw.primary_identifier = pool.identifier
+
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        db.session.add_all([periodical, volume])
+        od.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        pool.set_presentation_edition()
+        presentation = pool.presentation_edition
+        assert presentation.periodical == periodical
+
+        # Upstream decides this was never an issue of anything.
+        od.set_periodical(None)
+        db.session.flush()
+
+        pool.set_presentation_edition()
+
+        # The same combined edition is reused, and all three fields are gone.
+        assert pool.presentation_edition == presentation
+        assert presentation.periodical is None
+        assert presentation.periodical_volume is None
+        assert presentation.issue_position is None
+
     def test_set_presentation_edition(self, db: DatabaseTransactionFixture):
         """
         Make sure composite edition creation makes good choices when combining
