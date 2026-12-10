@@ -16,6 +16,7 @@ from palace.manager.sqlalchemy.model.identifier import (
     ISSNURNIdentifierParser,
     ProQuestIdentifierParser,
     RecursiveEquivalencyCache,
+    URNIdentifierParser,
     isbn_for_identifier,
 )
 from palace.manager.sqlalchemy.model.resource import Hyperlink
@@ -337,6 +338,14 @@ class TestIdentifier:
         # prefix, gives back the identifier we already have.
         same_identifier, is_new = Identifier.parse_urn(db.session, "URN:ISSN:03178471")
         assert same_identifier == identifier
+        assert False == is_new
+
+        # The same ISSN sent as a Palace URN, without its hyphen, also gives
+        # back the identifier we already have.
+        palace_urn, is_new = Identifier.parse_urn(
+            db.session, "urn:librarysimplified.org/terms/id/ISSN/03178471"
+        )
+        assert palace_urn == identifier
         assert False == is_new
 
         # A malformed ISSN raises an exception instead of being stored.
@@ -884,6 +893,60 @@ class TestProQuestIdentifierParser:
         parser = ProQuestIdentifierParser()
         result = parser.parse(identifier_string)
         assert expected_result == result
+
+
+class TestURNIdentifierParser:
+    @pytest.mark.parametrize(
+        "identifier_string,expected_result",
+        [
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/0317-8471",
+                (Identifier.ISSN, "0317-8471"),
+                id="canonical_issn",
+            ),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/03178471",
+                (Identifier.ISSN, "0317-8471"),
+                id="unhyphenated_issn",
+            ),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/2434-561x",
+                (Identifier.ISSN, "2434-561X"),
+                id="lowercase_check_character",
+            ),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISBN/9781449358068",
+                (Identifier.ISBN, "9781449358068"),
+                id="other_types_are_left_alone",
+            ),
+            pytest.param("urn:issn:0317-8471", None, id="issn_urn"),
+        ],
+    )
+    def test_parse(
+        self, identifier_string: str, expected_result: tuple[str, str] | None
+    ) -> None:
+        # An ISSN comes back canonical, so that it matches the row that will
+        # be stored for it.
+        parser = URNIdentifierParser()
+        assert expected_result == parser.parse(identifier_string)
+
+    @pytest.mark.parametrize(
+        "identifier_string",
+        [
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/0317-8470",
+                id="bad_check_character",
+            ),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/notanissn",
+                id="not_a_number",
+            ),
+        ],
+    )
+    def test_parse_rejects_malformed_issn(self, identifier_string: str) -> None:
+        parser = URNIdentifierParser()
+        with pytest.raises(ValueError):
+            parser.parse(identifier_string)
 
 
 class TestISSNURNIdentifierParser:

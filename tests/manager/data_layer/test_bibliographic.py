@@ -1193,6 +1193,35 @@ class TestBibliographicData:
         assert no_formats is not None and one_format is not None
         assert no_formats.calculate_hash() != one_format.calculate_hash()
 
+    @pytest.mark.parametrize(
+        "urn",
+        [
+            pytest.param("urn:issn:03178471", id="issn_urn"),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/03178471",
+                id="palace_urn",
+            ),
+        ],
+    )
+    def test_apply_with_issn_urn_identifier(
+        self, db: DatabaseTransactionFixture, urn: str
+    ) -> None:
+        # A publication identified by an ISSN imports whichever way its URN is
+        # written. The row is stored in canonical form, so the identifier
+        # parsed out of the URN has to be canonical too, or the two disagree
+        # and the publication is rejected.
+        bibliographic = BibliographicData(
+            data_source_name=DataSource.GUTENBERG,
+            primary_identifier_data=IdentifierData.parse_urn(urn),
+            title="A Magazine",
+        )
+        edition, _ = bibliographic.edition(db.session)
+        updated_edition, _ = bibliographic.apply(db.session, edition, None)
+
+        assert "A Magazine" == updated_edition.title
+        assert Identifier.ISSN == updated_edition.primary_identifier.type
+        assert "0317-8471" == updated_edition.primary_identifier.identifier
+
     def test_validate_primary_identifier_case_insensitive(
         self, db: DatabaseTransactionFixture
     ):

@@ -142,6 +142,22 @@ class URNIdentifierParser(IdentifierParser):
     """Parser for URN IDs."""
 
     def parse(self, identifier_string: str) -> tuple[str, str] | None:
+        """Read a type and an identifier out of a Palace URN.
+
+        An ISSN is put into its canonical form here, so that what this returns
+        matches the row that will be stored for it. Without that, a feed
+        sending "urn:librarysimplified.org/terms/id/ISSN/03178471" would get
+        back "03178471" while the row held "0317-8471", and the publication
+        would fail to import.
+
+        :param identifier_string: A string that may be a Palace URN, such as
+            "urn:librarysimplified.org/terms/id/ISSN/0317-8471".
+        :raises InvalidISSNError: If the URN names an ISSN but the ISSN in it
+            is malformed or its check character doesn't match the rest of the
+            number. This is a kind of ValueError.
+        :return: A 2-tuple of the identifier type and the identifier, or None
+            if the string is not a Palace URN.
+        """
         self.log.debug(f'Started parsing identifier string "{identifier_string}"')
 
         if identifier_string.startswith(Identifier.URN_SCHEME_PREFIX):
@@ -149,6 +165,8 @@ class URNIdentifierParser(IdentifierParser):
             type, identifier_string = list(
                 map(unquote, identifier_string.split("/", 1))
             )
+            if type == Identifier.ISSN:
+                identifier_string = normalize_issn(identifier_string)
             return (type, identifier_string)
 
         self.log.debug(
