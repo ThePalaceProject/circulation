@@ -114,12 +114,13 @@ def upgrade() -> None:
     )
     op.add_column("editions", sa.Column("issue_position", sa.Float(), nullable=True))
 
-    # The foreign keys and the check are added NOT VALID, which is what keeps
-    # them in that short transaction. Adding a constraint normally makes
-    # Postgres read every existing row to prove it passes, holding the table
-    # the whole time. NOT VALID skips that read; the constraint is still
-    # enforced on every row inserted or updated from here on, which is all we
-    # need it for.
+    # The foreign keys and the check are added NOT VALID, so they add no table
+    # scan to the stretch `editions` is held for. Adding a constraint normally
+    # makes Postgres read every existing row to prove it passes, and with the
+    # lock above still held, that read would fall squarely inside the time the
+    # previous release is shut out. NOT VALID skips it; the constraint is
+    # still enforced on every row inserted or updated from here on, which is
+    # all we need it for.
     #
     # They stay NOT VALID. The three columns were created a moment ago and are
     # NULL on every existing row, so the rows the scan would check cannot
