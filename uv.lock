@@ -2387,7 +2387,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytest-xdist", specifier = ">=3.5.0,<4" },
     { name = "requests-mock", specifier = "==1.12.1" },
-    { name = "types-aws-xray-sdk", specifier = "==2.16.0.20261122" },
+    { name = "types-aws-xray-sdk", specifier = "==2.16.0.20261204" },
     { name = "types-croniter", specifier = ">=6.2.4.20260711,<7" },
     { name = "types-flask-cors", specifier = ">=6.0.0,<7" },
     { name = "types-openpyxl", specifier = ">=3.1.5.20260807,<4" },
@@ -3657,11 +3657,11 @@ wheels = [
 
 [[package]]
 name = "types-aws-xray-sdk"
-version = "2.16.0.20261122"
+version = "2.16.0.20261204"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6a/a4/dc2c26cc073a1239e0d4d45ae3cd6d5426143188d0acd8ccfa8e7ded6453/types_aws_xray_sdk-2.16.0.20261122.tar.gz", hash = "sha256:56ec5b2baf8e4b2545fc706431a69eaeb4963285d2d0ee34a9ca3c5718096872", size = 25122, upload-time = "2026-11-22T08:57:23.328Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/86/72/0eb940d6004621a73acac11a200c41d7b6c48975015558ee5763f8f8e08d/types_aws_xray_sdk-2.16.0.20261204.tar.gz", hash = "sha256:517f788ee0da8943e23c94b804812f62dbc2c416b2ad66ee96a1140d7d2e70e9", size = 25099, upload-time = "2026-12-04T02:37:26.86Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6d/b9/a8fa51ecf4bb15d03e0b87eeb73ae9091136ec55d16a679ea124a5fb27b4/types_aws_xray_sdk-2.16.0.20261122-py3-none-any.whl", hash = "sha256:9d24139a452fcb9135cb398bd968b47846e175044329536da74c551370ce33b7", size = 45179, upload-time = "2026-11-22T08:57:22.501Z" },
+    { url = "https://files.pythonhosted.org/packages/37/25/bec0efd5221b7fb60d4eefdbeb0d733e7bb5c9881325b4df655f2bbce6db/types_aws_xray_sdk-2.16.0.20261204-py3-none-any.whl", hash = "sha256:2c0270cc3d190ca5fb8866e1968a7ad1ff49047a0eadb73ccb788b61ce181cf4", size = 45154, upload-time = "2026-12-04T02:37:26.005Z" },
 ]
 
 [[package]]
