@@ -91,6 +91,11 @@ class CustomListRepopulateScript(Script):
     entry-update sweep, which is either the hourly scheduled one or
     ``bin/custom_list_entries_sweep``.
 
+    That sweep runs in a Celery worker, which reads the periodicals setting
+    once when it starts. Restart the workers before running this, or the next
+    sweep rebuilds each marked list with periodicals still hidden, writes
+    ``UPDATED``, and uses the request up without saying anything.
+
     A list that is being updated right now is left alone and reported, rather
     than marked. An update partway through its batches would otherwise set the
     status back to ``UPDATED`` when it finished and throw the request away.

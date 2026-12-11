@@ -16,6 +16,7 @@ from palace.manager.sqlalchemy.model.classification import Genre
 from palace.manager.sqlalchemy.model.discovery_service_registration import (
     DiscoveryServiceRegistration,
 )
+from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.integration import (
     IntegrationLibraryConfiguration,
 )
@@ -25,6 +26,7 @@ from palace.manager.sqlalchemy.util import create, get_one_or_create
 from tests.fixtures.database import DatabaseTransactionFixture
 from tests.fixtures.library import LibraryFixture
 from tests.fixtures.marc import MarcExporterFixture
+from tests.fixtures.services import ServicesFixture
 
 
 class TestMarcExporter:
@@ -314,6 +316,36 @@ class TestMarcExporter:
             _ = result[0].license_pools[0].loans
 
         assert query_works(work_id_offset=works[3].id) == works[4:]
+
+    def test_query_works_periodicals(
+        self,
+        marc_exporter_fixture: MarcExporterFixture,
+        services_fixture: ServicesFixture,
+    ) -> None:
+        # This export reads the database rather than the search index, so the
+        # periodicals setting has to be applied here as well. A record written
+        # while periodicals are off would reach the library's ILS, where a
+        # patron could find it and follow its link back to us.
+        assert marc_exporter_fixture.collection1.id is not None
+        query_works = partial(
+            MarcExporter.query_works,
+            marc_exporter_fixture.session,
+            collection_id=marc_exporter_fixture.collection1.id,
+            work_id_offset=None,
+            batch_size=10,
+        )
+
+        works = marc_exporter_fixture.works()
+        issue = works[0]
+        issue.presentation_edition.medium = Edition.PERIODICAL_MEDIUM
+
+        # Periodicals are off by default, so the issue is left out and
+        # everything else is still exported.
+        assert query_works() == works[1:]
+
+        # Turning them on brings it back, with no reimport and no other change.
+        services_fixture.set_sitewide_config_option("periodicals_enabled", True)
+        assert query_works() == works
 
     def test_collection(self, marc_exporter_fixture: MarcExporterFixture) -> None:
         collection_id = marc_exporter_fixture.collection1.id
