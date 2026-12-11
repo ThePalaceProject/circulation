@@ -35,17 +35,10 @@ class PeriodicalData(BaseFrozenData):
     serial_type_guessed: bool = False
     """True when the kind above is a guess rather than something the source said.
 
-    A feed may name the serial with the schema.org ``schema:Periodical`` key,
-    which is the one name schema.org has for magazines, journals and
-    newspapers alike. We read it as a magazine, because that is the likeliest
-    of the three and it is the reading the feed profile gives vendors, but a
-    journal sent that way is recorded as a magazine and nothing in the feed
-    gets the difference back.
-
-    The extractor is the only place that can see this, so it records it here.
-    Whatever creates a ``Periodical`` from this reports it, so that a feed we
-    have read the wrong way can be found and its vendor asked to say which of
-    the three it means.
+    A feed naming the serial with ``schema:Periodical`` is read as a magazine,
+    because schema.org has one name for magazines, journals and newspapers
+    alike. Only the extractor can see this, so whatever creates a
+    ``Periodical`` reports it and the vendor can be asked which it meant.
     """
 
     identifier: IdentifierData | None = None
@@ -88,14 +81,9 @@ class PeriodicalData(BaseFrozenData):
     issue_position_from_date: bool = False
     """True when the position above was worked out from the issue's date.
 
-    A source that numbers its issues gives small numbers: 1, 2, 3. A source
-    that only dates them gives us nothing to sort by, so we build a number out
-    of the date instead, which is large: 20261101. The two are not comparable,
-    so a volume holding some of each would sort wrongly.
-
-    Whatever creates a volume from this sees every issue in it at once, which
-    is the only place the two can be brought onto one scale. This says which
-    issues would need rewriting there.
+    A numbered issue gives 1, 2, 3; a dated one gives 20261101. The two are
+    not comparable, so a volume holding some of each sorts wrongly. This says
+    which issues would need rewriting to put them on one scale.
     """
 
     @field_validator("language")
