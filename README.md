@@ -266,6 +266,18 @@ Celery and caching, we recommend that you use a separate database for each purpo
 #### General
 
 - `PALACE_BASE_URL`: The base URL of the application. Used to create absolute links. (optional)
+- `PALACE_PERIODICALS_ENABLED`: Whether periodicals (magazines, journals, newspapers) are shown to
+   patrons. Defaults to `false`. Periodicals are imported and added to the search index whatever this
+   is set to; it decides only whether a feed or a search may return them, and whether the Periodicals
+   entry point is offered. Turning it on therefore takes effect without reindexing anything, but the
+   value is read once when a process starts, so every process has to be restarted for a change to
+   take effect: the web processes, the scripts processes, and the Celery workers (optional). Restart
+   the workers before you do anything else. The step below runs in a worker, and a worker that still
+   has the old value will use the request up and rebuild the list with periodicals still hidden,
+   without reporting anything. After everything is restarted, run `bin/custom_list_repopulate` once.
+   Auto-updating custom lists are refreshed incrementally, so without it any issue imported while the
+   setting was off stays missing from the lists that should hold it, and from any lane built on
+   them.
 - `PALACE_PATRON_WEB_HOSTNAMES`: Only web applications from these hosts can call the endpoints that manage patron
    data, such as loans, holds, and the patron profile. This can be a single hostname (`http://catalog.library.org`)
    or a pipe-separated list of hostnames (`http://catalog.library.org|https://beta.library.org`). You can also set
