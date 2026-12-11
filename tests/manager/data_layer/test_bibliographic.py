@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from freezegun import freeze_time
+from sqlalchemy import text
 
 from palace.opds import opds2
 from palace.opds.opds2 import PublicationFeedNoValidation
@@ -2049,10 +2050,11 @@ class TestBibliographicData:
     def test_apply_keeps_importing_when_a_volume_is_duplicated(
         self, db: DatabaseTransactionFixture
     ) -> None:
-        # Until the unique constraint on (periodical_id, label) is under this
-        # code, two issues of one volume arriving at once can each create a
-        # row. The damage has to stop there: looking the volume up must not
-        # raise, or every later issue of it would fail to import for good.
+        # The unique constraint on (periodical_id, label) means two issues of
+        # one volume cannot each create a row. `interchangeable` is the
+        # insurance behind it: if a duplicate ever did get in, looking the
+        # volume up must not raise, or every later issue of that volume would
+        # fail to import for good.
         data = PeriodicalData(
             serial_type=SerialType.MAGAZINE,
             identifier=IdentifierData(type=Identifier.ISSN, identifier="0317-8471"),
@@ -2071,7 +2073,20 @@ class TestBibliographicData:
         ).apply(db.session, edition, None)
         db.session.flush()
 
-        # Forge the duplicate the missing constraint would have refused.
+        # Drop the constraint for the length of this test, so the duplicate
+        # it refuses can be forged and the fallback behind it exercised. The
+        # fixture rolls the transaction back, so the constraint comes back
+        # with it.
+        [constraint] = db.session.execute(
+            text(
+                "SELECT conname FROM pg_constraint "
+                "WHERE conrelid = 'periodical_volumes'::regclass AND contype = 'u'"
+            )
+        ).one()
+        db.session.execute(
+            text(f"ALTER TABLE periodical_volumes DROP CONSTRAINT {constraint}")
+        )
+
         [periodical] = db.session.query(Periodical).all()
         db.session.add(PeriodicalVolume(periodical=periodical, label="2026"))
         db.session.flush()
@@ -2232,7 +2247,7 @@ class TestBibliographicData:
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, edition)
             db.session.flush()
-        assert [s for s in statements if s.startswith("UPDATE periodicals")] == []
+        assert [s for s in statements if s.touches("UPDATE periodicals")] == []
 
         # An issue with no cover of its own is not even looked up.
         coverless = db.edition()
@@ -2264,14 +2279,14 @@ class TestBibliographicData:
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, first)
             db.session.flush()
-        assert [s for s in statements if "FOR UPDATE" in s]
+        assert [s for s in statements if s.touches("FOR UPDATE")]
         assert periodical.cover_id == first.cover_id
 
         # Re-importing it moves nothing, so no lock is taken.
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, first)
             db.session.flush()
-        assert [s for s in statements if "FOR UPDATE" in s] == []
+        assert [s for s in statements if s.touches("FOR UPDATE")] == []
 
         # A newer issue still wins after the second look.
         second = db.edition()
