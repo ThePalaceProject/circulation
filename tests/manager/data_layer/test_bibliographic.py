@@ -2279,14 +2279,14 @@ class TestBibliographicData:
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, first)
             db.session.flush()
-        assert [s for s in statements if s.touches("FOR UPDATE")]
+        assert [s for s in statements if s.touches("FOR NO KEY UPDATE")]
         assert periodical.cover_id == first.cover_id
 
         # Re-importing it moves nothing, so no lock is taken.
         with db.record_statements() as statements:
             bibliographic._refresh_periodical_cover(db.session, periodical, first)
             db.session.flush()
-        assert [s for s in statements if s.touches("FOR UPDATE")] == []
+        assert [s for s in statements if s.touches("FOR NO KEY UPDATE")] == []
 
         # A newer issue still wins after the second look.
         second = db.edition()
@@ -2298,6 +2298,54 @@ class TestBibliographicData:
         bibliographic._refresh_periodical_cover(db.session, periodical, second)
         db.session.flush()
         assert periodical.cover_id == second.cover_id
+
+        # The lock has to be FOR NO KEY UPDATE, not FOR UPDATE. The issue's
+        # `periodical_id` is written before this runs, and the foreign key
+        # behind it makes Postgres hold FOR KEY SHARE on the magazine for the
+        # rest of the transaction. FOR UPDATE conflicts with that, so two
+        # issues of one magazine would wait on each other's foreign key lock
+        # and Postgres would kill one of them.
+        third = db.edition()
+        third.published = datetime.date(2027, 1, 1)
+        third.cover = Resource(url="http://example.com/january")
+        third.set_periodical(periodical, issue_position=1)
+        db.session.flush()
+        with db.record_statements() as statements:
+            bibliographic._refresh_periodical_cover(db.session, periodical, third)
+            db.session.flush()
+        assert [s for s in statements if s.touches("FOR UPDATE")] == []
+
+    def test_refresh_periodical_cover_ignores_combined_editions(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An issue with more than one source also has a combined edition,
+        # which carries the same magazine, volume and position as the issue it
+        # stands for. It ties with its own sources on every part of the
+        # ordering and wins on id for being newer, and it is rebuilt *after*
+        # the magazine is refreshed -- so if it counted here, replacing an
+        # issue's cover would leave the magazine showing the old one with
+        # nothing to correct it.
+        periodical = Periodical(title="Example Science Monthly")
+        db.session.add(periodical)
+        bibliographic = BibliographicData(data_source_name=DataSource.GUTENBERG)
+
+        issue = db.edition()
+        issue.published = datetime.date(2026, 11, 1)
+        issue.cover = Resource(url="http://example.com/new-cover")
+        issue.set_periodical(periodical, issue_position=11)
+
+        # The combined edition, still holding the cover the feed replaced.
+        combined = db.edition(data_source_name=DataSourceConstants.PRESENTATION_EDITION)
+        combined.published = issue.published
+        combined.cover = Resource(url="http://example.com/old-cover")
+        combined.set_periodical(periodical, issue_position=11)
+        db.session.flush()
+        assert combined.id > issue.id
+
+        bibliographic._refresh_periodical_cover(db.session, periodical, issue)
+        db.session.flush()
+
+        assert periodical.cover_id == issue.cover_id
 
     def test_apply_rebuilds_the_work_when_an_issue_gains_a_magazine(
         self,
