@@ -901,11 +901,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         # FIXME: There are no measurements in OPDS 2.0
         measurements: list[Any] = []
 
-        # FIXME: We do not read a series out of OPDS 2.0 yet. `belongsTo`
-        # does carry one and the feed model parses it, so the information is
-        # there for the taking, but reading it would start filling in a series
-        # on books that are already imported, which changes how they are
-        # grouped and displayed. That needs a change of its own.
+        # FIXME: `belongsTo` carries a series and the feed model parses it,
+        # but reading it would set a series on books already imported, which
+        # changes how they are grouped and displayed. That needs its own change.
         series = None
         series_position = None
 
@@ -948,16 +946,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
     ) -> PeriodicalData | None:
         """Read the serial a publication is an issue of out of its ``belongsTo``.
 
-        :param publication: The publication being imported.
-        :param publisher: The issue's publisher. A serial reference has no
-            place to put one, and an issue is published by whoever publishes
-            the serial, so the issue's is the best we have.
-        :param language: The issue's language, for the same reason.
-        :param published: The date the issue came out, used to work out where
-            it sorts when the feed does not number its issues.
-        :return: What the feed said about the serial, or None if it did not say
-            the publication is an issue of one. Most publications are books,
-            so None is the usual answer.
+        A serial reference has nowhere to put a publisher or a language, so
+        the issue's own are used. Returns None when the publication is not an
+        issue of a serial, which is the usual answer.
         """
         belongs_to = publication.metadata.belongs_to
         serial = belongs_to.serial
@@ -969,13 +960,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         issue_position = self._issue_position(serial.position, published)
 
         return PeriodicalData(
-            # The feed models and the database have a serial type each, because
-            # palace-opds does not depend on palace-manager, and the two hold
-            # the same values on purpose. Converting by value rather than
-            # through a mapping of our own keeps the two in step: a kind the
-            # database does not know raises a ValueError, which fails this one
-            # publication, where a missing entry in a mapping would raise a
-            # KeyError and take the whole feed page down with it.
+            # The feed models and the database hold the same serial types on
+            # purpose, so convert by value. A kind the database does not know
+            # raises a ValueError, which fails this publication alone.
             serial_type=(SerialType(serial_type) if serial_type is not None else None),
             serial_type_guessed=self._serial_type_guessed(belongs_to),
             identifier=self._extract_serial_identifier(serial),
@@ -998,10 +985,8 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
     ) -> IdentifierData | None:
         """Read the serial's own identifier, normally its ISSN.
 
-        This is the identifier of the magazine, not of the issue.
-
-        A serial we cannot identify is still worth having, so an identifier we
-        cannot read is logged and left out rather than failing the issue.
+        This identifies the magazine, not the issue. One we cannot read is
+        logged and left out rather than failing the issue.
         """
         if serial.identifier is None:
             return None
@@ -1018,16 +1003,11 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
     def _serial_type_guessed(belongs_to: rwpm.BelongsTo) -> bool:
         """Did we have to guess what kind of serial this is?
 
-        The ``schema:Periodical`` key is read as a magazine. Schema.org has one
-        name for magazines, journals and newspapers alike, so a feed using it
-        has already lost the difference between the three and nothing in the
-        feed gets it back. Magazine is the likeliest of them, so that is what
-        we record, and it can be wrong.
-
-        A feed can send ``schema:Periodical`` next to a key that does name the
-        kind. The more specific key wins, and then nothing was guessed. So this
-        asks whether the serial we actually used came from that key, rather
-        than whether the key was there at all.
+        The ``schema:Periodical`` key is read as a magazine, because
+        schema.org has one name for magazines, journals and newspapers alike.
+        A feed may send it next to a key that does name the kind, and then the
+        more specific key wins and nothing was guessed, so this asks where the
+        serial we used came from rather than whether the key was present.
         """
         from_schema_key = len(obj_or_tuple_to_tuple(belongs_to.schema_periodical))
         return from_schema_key > 0 and len(belongs_to.serials) == from_schema_key
@@ -1038,23 +1018,11 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
     ) -> int | float | None:
         """Work out where an issue sorts within its volume. Lower comes first.
 
-        A feed that numbers its issues is taken at its word. A feed that only
-        dates them gives us nothing to sort by, so the date is turned into a
-        number: 1 November 2026 becomes 20261101. Later dates give larger
-        numbers, so issues sort into the order they came out.
-
-        The two are not on the same scale -- a numbered issue is 11 where a
-        dated one is 20261101 -- so a volume holding some of each sorts
-        wrongly. The feeds we have seen use one or the other throughout, and
-        this is the only place that sees a single issue, so the position is
-        recorded as-is together with
-        :attr:`~palace.manager.data_layer.periodical.PeriodicalData.issue_position_from_date`.
-        Whatever builds a volume sees all of its issues at once and can bring
-        them onto one scale.
-
-        :param provider_position: The position the feed gave, if it gave one.
-        :param published: The date the issue came out, if the feed gave one.
-        :return: A sort key, or None if the feed gave us neither.
+        A feed that numbers its issues is taken at its word. One that only
+        dates them gets a number built from the date, so 1 November 2026
+        becomes 20261101 and later issues sort later. The two scales are not
+        comparable, so ``PeriodicalData.issue_position_from_date`` records
+        which of the two this is.
         """
         if provider_position is not None:
             return provider_position
@@ -1066,26 +1034,12 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
     def _volume_position(volume_label: str | None) -> int | None:
         """Work out where a volume sorts within its serial. Lower comes first.
 
-        A volume label is free text, and only a label that is purely a number
-        tells us anything about order. "2026" and "12" sort; "Winter" and
-        "Series II" do not, and get no position rather than a made-up one.
-
-        The order comes from the label and never from the `position` a feed
-        may send alongside it, which the feed profile rules out in P-6. Read
-        strictly, that `position` is where *the issue* sits inside the volume,
-        not where the volume sits in the run, and feeds use it both ways. The
-        profile therefore tells vendors to send it only as a copy of a numeric
-        label, and tells us to ignore it.
-
-        Ignoring it is the safe reading rather than the cautious one. The
-        number we return is stored on the volume, and an issue's permanent
-        work ID is built from the volume's position in preference to its
-        label. A number meaning two different things in two different feeds
-        would merge issues that are not the same issue, which no later import
-        undoes. A volume that will not sort is the smaller harm.
-
-        :param volume_label: What the feed calls the volume, if it named one.
-        :return: A sort key, or None if the label is not a number.
+        Only a label that is purely a number tells us anything about order, so
+        "Winter" gets no position rather than a made-up one. The feed profile
+        rules out the ``position`` a feed may send alongside the label (P-6):
+        read strictly it is where the issue sits inside the volume, feeds use
+        it both ways, and this number reaches an issue's permanent work ID, so
+        an ambiguous one would merge issues that are not the same issue.
         """
         if volume_label is None:
             return None

@@ -699,10 +699,8 @@ class TestOPDS2WithODLExtractor:
     ) -> None:
         """A volume's own position is ignored, however tempting it looks.
 
-        The feed profile rules it out in P-6: read strictly it says where the
-        issue sits inside the volume, not where the volume sits in the run,
-        and feeds use it both ways. So a volume whose label will not sort gets
-        no position, even when the feed offers a number for the taking.
+        P-6 of the feed profile rules it out, so a volume whose label will not
+        sort gets no position even when the feed offers a number.
         """
         publication = odl_extractor_fixture.opds2_publication(
             type="https://schema.org/PublicationIssue",
