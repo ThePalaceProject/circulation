@@ -694,6 +694,34 @@ class TestOPDS2WithODLExtractor:
         assert periodical.issue_position == 20261101
         assert periodical.issue_position_from_date is True
 
+    def test__extract_periodical_data_ignores_the_feeds_volume_position(
+        self, odl_extractor_fixture: ODLExtractorTestFixture
+    ) -> None:
+        """A volume's own position is ignored, however tempting it looks.
+
+        The feed profile rules it out in P-6: read strictly it says where the
+        issue sits inside the volume, not where the volume sits in the run,
+        and feeds use it both ways. So a volume whose label will not sort gets
+        no position, even when the feed offers a number for the taking.
+        """
+        publication = odl_extractor_fixture.opds2_publication(
+            type="https://schema.org/PublicationIssue",
+            title="Winter 2026",
+            belongs_to=rwpm.BelongsTo(
+                magazine=rwpm.SerialReference(name="Example Science Monthly"),
+                volume=rwpm.Contributor(name="Winter 2026", position=4),
+            ),
+        )
+        extractor = odl_extractor_fixture.extractor()
+
+        periodical = extractor._extract_periodical_data(
+            publication, publisher=None, language=None, published=None
+        )
+
+        assert periodical is not None
+        assert periodical.volume_label == "Winter 2026"
+        assert periodical.volume_position is None
+
     def test__extract_periodical_data_unreadable_identifier(
         self,
         odl_extractor_fixture: ODLExtractorTestFixture,

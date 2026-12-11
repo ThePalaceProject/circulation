@@ -984,6 +984,8 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             publisher=publisher,
             language=language,
             volume_label=volume_label,
+            # The volume's own `position`, where the feed sends one, is
+            # deliberately not read here. See `_volume_position`.
             volume_position=self._volume_position(volume_label),
             issue_position=issue_position,
             issue_position_from_date=(
@@ -1067,6 +1069,20 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         A volume label is free text, and only a label that is purely a number
         tells us anything about order. "2026" and "12" sort; "Winter" and
         "Series II" do not, and get no position rather than a made-up one.
+
+        The order comes from the label and never from the `position` a feed
+        may send alongside it, which the feed profile rules out in P-6. Read
+        strictly, that `position` is where *the issue* sits inside the volume,
+        not where the volume sits in the run, and feeds use it both ways. The
+        profile therefore tells vendors to send it only as a copy of a numeric
+        label, and tells us to ignore it.
+
+        Ignoring it is the safe reading rather than the cautious one. The
+        number we return is stored on the volume, and an issue's permanent
+        work ID is built from the volume's position in preference to its
+        label. A number meaning two different things in two different feeds
+        would merge issues that are not the same issue, which no later import
+        undoes. A volume that will not sort is the smaller harm.
 
         :param volume_label: What the feed calls the volume, if it named one.
         :return: A sort key, or None if the label is not a number.
