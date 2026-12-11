@@ -1044,22 +1044,22 @@ class BibliographicData(BaseMutableData):
 
         volume = None
         if data.volume_label:
-            # Two issues of the same volume arriving at the same moment can
-            # each create a row, unless the database refuses the second
-            # insert. The unique constraint that refuses it is part of the
-            # periodicals tables change, which this branch is not yet stacked
-            # on top of.
+            # A volume is named once within its periodical: the unique
+            # constraint on (periodical_id, label) refuses the second insert,
+            # so two issues of one volume arriving at the same moment do not
+            # each create a row. The second one picks up the row the first
+            # made.
             #
-            # `interchangeable` is what we do if a duplicate gets in anyway.
-            # Without it the default is to raise, and raising here is much
-            # worse than it sounds: it would not be the import that made the
-            # duplicate that fails, but every later issue of that volume,
-            # forever, because each one looks the volume up by the same pair
-            # and finds two rows. Taking either row instead leaves the volume
-            # split across two records, which is wrong on screen but recovers
-            # on its own once the rows are merged. Once the constraint is
-            # under this code there can be no duplicate and this does
-            # nothing.
+            # `interchangeable` is insurance against that constraint not
+            # holding. It costs nothing while it does: there can be no
+            # duplicate, so there is never a second row to choose between.
+            # If one ever did get in, the default would be to raise, and
+            # raising here is worse than it sounds -- the import that fails
+            # would not be the one that made the duplicate, but every later
+            # issue of that volume, for good, because each looks the volume
+            # up by the same pair and finds two rows. Taking either row
+            # leaves the volume split across two records, which is wrong on
+            # screen but comes right once they are merged.
             volume, _ = get_one_or_create(
                 db,
                 PeriodicalVolume,
