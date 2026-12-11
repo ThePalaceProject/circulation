@@ -21,8 +21,8 @@ class PeriodicalData(BaseFrozenData):
     only that an issue belongs to a magazine called "Harper's" gives us a
     title and nothing else.
 
-    Nothing reads this yet. The OPDS 2.0 extractor fills it in from
-    ``belongsTo`` in a later change.
+    The OPDS 2.0 extractor fills this in from ``belongsTo``. Nothing reads it
+    yet; the importer that creates the rows comes in a later change.
     """
 
     serial_type: SerialType | None = None
@@ -30,6 +30,15 @@ class PeriodicalData(BaseFrozenData):
 
     ``SerialType.PERIODICAL`` means the source said it comes out in issues but
     not what kind of thing it is. ``None`` means it did not say at all.
+    """
+
+    serial_type_guessed: bool = False
+    """True when the kind above is a guess rather than something the source said.
+
+    A feed naming the serial with ``schema:Periodical`` is read as a magazine,
+    because schema.org has one name for magazines, journals and newspapers
+    alike. Only the extractor can see this, so whatever creates a
+    ``Periodical`` reports it and the vendor can be asked which it meant.
     """
 
     identifier: IdentifierData | None = None
@@ -67,6 +76,14 @@ class PeriodicalData(BaseFrozenData):
     This allows a decimal, because an issue sitting between two numbered
     issues (#0, a half issue, #14.1) needs one to sort in the right place.
     The value is only ever a sort key, so we keep whichever we were given.
+    """
+
+    issue_position_from_date: bool = False
+    """True when the position above was worked out from the issue's date.
+
+    A numbered issue gives 1, 2, 3; a dated one gives 20261101. The two are
+    not comparable, so a volume holding some of each sorts wrongly. This says
+    which issues would need rewriting to put them on one scale.
     """
 
     @field_validator("language")
