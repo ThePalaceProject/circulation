@@ -183,6 +183,53 @@ release 1, before dropping it in release 2:
 Both the read-side (`deferred`) and write-side (`server_default`) changes are backwards-compatible, so they
 belong together in **release 1**; the drop is **release 2**.
 
+**To drop a whole table, divide the work at the relationship, not at the model.** A table is more
+difficult to stop using than the column rules above show. There are two reasons.
+
+- **A `relationship()` is a read.** SQLAlchemy reads a relationship when you delete its parent. It does
+  this to cascade the delete (`mapper.cascade_iterator`), or to set the child foreign key to null
+  (`dependency.presort_deletes`). A mapped `Parent.children` thus does not stop the use of the child table,
+  even if no application code uses the attribute. Each `session.delete(parent)` continues to do a SELECT on
+  the child table. In release 1, delete the `relationship()` definitions and the related `back_populates`
+  definitions. It is not enough to remove the code that used them.
+- **A new schema comes from the models, not from the migrations.**
+  `InstanceInitializationScript.initialize_database_schema` calls `SessionManager.initialize_schema`
+  (`metadata.create_all`) and then sets the alembic head. If you delete the model class, the table is thus
+  absent from each new database immediately. The migrations do not change this. The backwards-compatibility
+  test makes its "current" schema in the same way.
+
+These two reasons put the release boundary between the relationship and the model:
+
+1. **Release 1:** Delete the relationships and their `back_populates`. Delete the tests of the model.
+   **Keep the model class**, so that the table stays in new schemas.
+2. **Release 2:** Delete the model class. Drop the table in a migration.
+
+Do not divide the work at the model. If release 1 deletes the class and release 2 drops the table, the
+procedure fails: release 1 removes the table from new installations, but N-1 continues to map the
+relationships.
+
+In release 1, three conditions are easy to miss:
+
+- **If you delete the relationship, parent deletes can fail.** The relationship did the cascade, or it set
+  the child foreign key to null. When the relationship is gone, only the database rules apply. If the child
+  foreign key has no `ON DELETE` clause, the database does not permit the parent delete while rows stay in
+  the child table. A foreign key that has an `ON DELETE CASCADE` clause needs no correction. For the other
+  foreign keys, do one of these two procedures:
+  - Add an `ON DELETE` clause to the foreign key.
+  - Make the table empty in the release-1 migration.
+- **To make the table empty, use `DELETE` and not `TRUNCATE`.** The release-1 migration runs while N-1
+  continues to operate, and N-1 continues to map the relationship. N-1 thus does a SELECT on the child
+  table at each parent delete. `TRUNCATE` gets an `ACCESS EXCLUSIVE` lock, which is not compatible with
+  those reads. A `TRUNCATE` that waits for the lock also stops all later queries on that table. A `DELETE`
+  gets only a `ROW EXCLUSIVE` lock and does not stop those reads. The WAL volume and the dead rows are not
+  important, because release 2 drops the table.
+  - If the table is too large for one `DELETE`, set a short `lock_timeout` before the `TRUNCATE`
+    (`op.execute("SET lock_timeout = '2s'")`). A lock conflict then stops the migration quickly, but does
+    not stop traffic.
+- **Delete the tests of the model in release 1.** The backwards-compatibility test runs the N-1 *test
+  suite* against the new schema. Tests that make rows in the table thus fail in release 2, although no
+  application code fails.
+
 The same constraint applies in reverse when adding required schema: a new non-nullable column must first be
 added as nullable, or with a **server default** so the database fills it in for rows written by N-1 code (which
 does not yet know about the column). Never write a single migration that both adds a not-yet-used column as
