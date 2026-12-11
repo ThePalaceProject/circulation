@@ -20,6 +20,7 @@ from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.orm import Mapped, Query, aliased, relationship
 from sqlalchemy.orm.session import Session
 from sqlalchemy.sql import Select
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.expression import and_, or_, true
 from sqlalchemy.sql.functions import count
 
@@ -34,7 +35,7 @@ from palace.manager.sqlalchemy.constants import EditionConstants
 from palace.manager.sqlalchemy.hassessioncache import HasSessionCache
 from palace.manager.sqlalchemy.hybrid import hybrid_property
 from palace.manager.sqlalchemy.model.base import Base
-from palace.manager.sqlalchemy.model.coverage import CoverageRecord, Timestamp
+from palace.manager.sqlalchemy.model.coverage import Timestamp
 from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.identifier import Identifier
 from palace.manager.sqlalchemy.model.integration import (
@@ -131,12 +132,6 @@ class Collection(Base, HasSessionCache, RedisKeyMixin):
 
     catalog: Mapped[list[Identifier]] = relationship(
         "Identifier", secondary="collections_identifiers", back_populates="collections"
-    )
-
-    # A Collection can be associated with multiple CoverageRecords
-    # for Identifiers in its catalog.
-    coverage_records: Mapped[list[CoverageRecord]] = relationship(
-        "CoverageRecord", back_populates="collection", cascade="all"
     )
 
     # A collection may be associated with one or more custom lists.
@@ -647,17 +642,17 @@ class Collection(Base, HasSessionCache, RedisKeyMixin):
         #     - At least one available license (if holds are not allowed)
         #  - Unlimited type and active
         #     - Open access are a subset of unlimited
-        metered_filter = and_(  # type: ignore[type-var]
+        metered_filter: ColumnElement[Boolean] = and_(  # type: ignore[type-var]
             LicensePool.active_status == true(),
             LicensePool.metered_or_equivalent_type == true(),
         )
         if not allow_holds:
-            metered_filter = and_(  # type: ignore[assignment]
+            metered_filter = and_(
                 metered_filter,
                 LicensePool.licenses_available > 0,
             )
 
-        unlimited_filter = and_(  # type: ignore[type-var]
+        unlimited_filter: ColumnElement[Boolean] = and_(  # type: ignore[type-var]
             LicensePool.unlimited_type == true(),
             LicensePool.active_status == true(),
         )

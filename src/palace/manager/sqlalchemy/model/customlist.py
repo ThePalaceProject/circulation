@@ -13,7 +13,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    Table,
     Unicode,
     UniqueConstraint,
     false,
@@ -166,6 +165,31 @@ class CustomList(Base):
             # ones that already have lanes built on them.
             cls.library_id.is_distinct_from(library.id),
         )
+
+    def is_owned_by(self, library: Library) -> bool:
+        """Does this library own the list?
+
+        An ownerless list (one whose library was deleted) is owned by no library.
+        Ids are compared rather than objects, so that this check mirrors the
+        library filter in :meth:`shared_with_library` and does not load the
+        ``library`` relationship.
+
+        :param library: The library to check.
+        :return: True if ``library`` owns this list.
+        """
+        return self.library_id is not None and self.library_id == library.id
+
+    def is_usable_by(self, library: Library) -> bool:
+        """May this library read the list and build lanes on it?
+
+        A library can use the lists it owns plus the lists that
+        :meth:`shared_with_library` returns for it: the lists shared on this Palace
+        Manager, including shared lists that no longer have an owner.
+
+        :param library: The library to check.
+        :return: True if ``library`` owns this list or the list is shared.
+        """
+        return self.shared_locally or self.is_owned_by(library)
 
     @classmethod
     def all_from_data_sources(cls, _db, data_sources):
@@ -385,32 +409,6 @@ class CustomList(Base):
         return db.execute(
             select(func.count()).where(CustomListEntry.list_id == self.id)
         ).scalar_one()
-
-
-# Retained for one release only. Sharing state now lives on
-# CustomList.shared_locally, and no code reads or writes this table. It stays in
-# Base.metadata so that a database built by create_all still has it, which keeps the
-# previous release working while this release's migration runs online -- see the
-# online-migration section of CLAUDE.md. A stacked follow-up PR drops it.
-customlist_sharedlibrary: Table = Table(
-    "customlist_sharedlibraries",
-    Base.metadata,
-    Column(
-        "customlist_id",
-        Integer,
-        ForeignKey("customlists.id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
-    ),
-    Column(
-        "library_id",
-        Integer,
-        ForeignKey("libraries.id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
-    ),
-    UniqueConstraint("customlist_id", "library_id"),
-)
 
 
 class CustomListEntry(Base):

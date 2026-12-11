@@ -30,10 +30,15 @@ from palace.manager.sqlalchemy.model.licensing import (
     RightsStatus,
 )
 from palace.manager.sqlalchemy.model.patron import Hold, Loan
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation
 from palace.manager.sqlalchemy.util import create
 from palace.manager.util import first_or_default
 from tests.fixtures.database import DatabaseTransactionFixture
+from tests.fixtures.search import WorkQueueIndexingFixture
 
 
 class TestDeliveryMechanismFixture:
@@ -1088,6 +1093,77 @@ class TestLicensePool:
         assert work.last_update_time is not None
         assert (utc_now() - pool.last_updated) < datetime.timedelta(seconds=2)
 
+    def test_set_presentation_edition_keeps_the_periodical_link(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An issue with more than one source edition gets a combined
+        # presentation edition built for it. The link to the magazine has to
+        # survive that, or `Work.periodical` comes back empty for an issue
+        # that plainly belongs to one.
+        od, pool = db.edition(
+            data_source_name=DataSource.OVERDRIVE, with_license_pool=True
+        )
+        mw = db.edition(
+            data_source_name=DataSource.METADATA_WRANGLER, with_license_pool=False
+        )
+        mw.primary_identifier = pool.identifier
+
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        db.session.add_all([periodical, volume])
+        od.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        pool.set_presentation_edition()
+        presentation = pool.presentation_edition
+
+        # The presentation edition is a new, combined Edition...
+        assert presentation != od
+        assert presentation != mw
+
+        # ...and it carries the magazine, the volume and the issue's place in
+        # that volume.
+        assert presentation.periodical == periodical
+        assert presentation.periodical_volume == volume
+        assert presentation.issue_position == 3
+
+    def test_set_presentation_edition_drops_a_removed_periodical_link(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The combined presentation edition is reused rather than rebuilt from
+        # nothing, so when the last source edition stops claiming a magazine
+        # the old link has to be taken off it. Otherwise `Work.periodical`
+        # keeps reporting a magazine the issue no longer belongs to.
+        od, pool = db.edition(
+            data_source_name=DataSource.OVERDRIVE, with_license_pool=True
+        )
+        mw = db.edition(
+            data_source_name=DataSource.METADATA_WRANGLER, with_license_pool=False
+        )
+        mw.primary_identifier = pool.identifier
+
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        db.session.add_all([periodical, volume])
+        od.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        pool.set_presentation_edition()
+        presentation = pool.presentation_edition
+        assert presentation.periodical == periodical
+
+        # Upstream decides this was never an issue of anything.
+        od.set_periodical(None)
+        db.session.flush()
+
+        pool.set_presentation_edition()
+
+        # The same combined edition is reused, and all three fields are gone.
+        assert pool.presentation_edition == presentation
+        assert presentation.periodical is None
+        assert presentation.periodical_volume is None
+        assert presentation.issue_position is None
+
     def test_set_presentation_edition(self, db: DatabaseTransactionFixture):
         """
         Make sure composite edition creation makes good choices when combining
@@ -2023,3 +2099,43 @@ class TestLicensePoolDeliveryMechanism:
         # NOTE: we are not interested in the result returned by repr,
         # we just want to make sure that repr doesn't throw any unexpected exceptions
         repr(license_delivery_mechanism_mock)
+
+    @pytest.mark.parametrize(
+        "change,reindexed",
+        [
+            pytest.param("add", True, id="delivery mechanism added"),
+            pytest.param("remove", True, id="delivery mechanism removed"),
+            pytest.param("edit", False, id="delivery mechanism edited"),
+        ],
+    )
+    def test_lpdm_change_queues_reindex(
+        self,
+        db: DatabaseTransactionFixture,
+        work_queue_indexing: WorkQueueIndexingFixture,
+        change: str,
+        reindexed: bool,
+    ) -> None:
+        """Search leaves out pools with no delivery mechanism, so gaining or losing
+        one makes the Work's document wrong. Editing one leaves the pool holding a
+        mechanism either way, so there is nothing for search to catch up with."""
+        work = db.work(with_license_pool=True)
+        [pool] = work.license_pools
+        work_queue_indexing.clear()
+
+        if change == "add":
+            LicensePoolDeliveryMechanism.set(
+                pool.data_source,
+                pool.identifier,
+                "application/pdf",
+                DeliveryMechanism.ADOBE_DRM,
+                RightsStatus.IN_COPYRIGHT,
+            )
+        elif change == "remove":
+            for lpdm in list(pool.delivery_mechanisms):
+                lpdm.delete()
+        else:
+            [lpdm] = pool.delivery_mechanisms
+            lpdm.available = not lpdm.available
+        db.session.flush()
+
+        assert work_queue_indexing.is_queued(work, clear=True) is reindexed

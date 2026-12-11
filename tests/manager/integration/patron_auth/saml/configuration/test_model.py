@@ -1,7 +1,11 @@
+import html
 import json
 import logging
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, call, create_autospec
 
@@ -18,15 +22,27 @@ from palace.manager.integration.patron_auth.saml.configuration.model import (
     ACS_SELECTION_POLICY_LABELS,
     SAMLAuthnContextClass,
     SAMLAuthnContextComparison,
+    SAMLConfigurationError,
     SAMLOneLoginConfiguration,
+    SAMLUnknownIdentityProviderError,
     SAMLWebSSOAuthSettings,
+    sp_environment_check,
 )
 from palace.manager.integration.patron_auth.saml.configuration.problem_details import (
+    SAML_GENERIC_PARSING_ERROR,
     SAML_INCORRECT_METADATA,
     SAML_INCORRECT_PRIVATE_KEY,
 )
+from palace.manager.integration.patron_auth.saml.configuration.promotion import (
+    ACCEPT_RELAY_STATE_PROMOTE_LABEL_ENV_VAR,
+    ALLOW_PROMOTION_ENV_VAR,
+)
 from palace.manager.integration.patron_auth.saml.configuration.service_provider import (
     ACS_SELECTION_POLICY_ENV_VAR,
+    METADATA_ENV_VAR,
+    METADATA_FILE_ENV_VAR,
+    PRIVATE_KEY_ENV_VAR,
+    PRIVATE_KEY_FILE_ENV_VAR,
 )
 from palace.manager.integration.patron_auth.saml.metadata.federations import incommon
 from palace.manager.integration.patron_auth.saml.metadata.model import (
@@ -42,6 +58,7 @@ from palace.manager.integration.patron_auth.saml.metadata.model import (
 )
 from palace.manager.integration.patron_auth.saml.metadata.parser import (
     SAMLMetadataParser,
+    SAMLMetadataParsingError,
 )
 from palace.manager.sqlalchemy.model.saml import (
     SAMLFederatedIdentityProvider,
@@ -445,6 +462,71 @@ class TestSamlSpConfiguration:
             "Service Provider's XML metadata (from this setting) must contain exactly one declaration of SPSSODescriptor"
         )
 
+    @pytest.mark.parametrize(
+        "setting, metadata_type",
+        [
+            pytest.param("service_provider_xml_metadata", "Service Provider", id="sp"),
+            pytest.param(
+                "non_federated_identity_provider_xml_metadata",
+                "Identity Provider",
+                id="idp",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "error, expected, expected_detail",
+        [
+            pytest.param(
+                SAMLMetadataParsingError("bad tag"),
+                SAML_INCORRECT_METADATA,
+                "{metadata_type}'s metadata has incorrect format: bad tag",
+                id="parsing-error",
+            ),
+            pytest.param(
+                ValueError("unexpected"),
+                SAML_GENERIC_PARSING_ERROR,
+                "unexpected",
+                id="unexpected-error",
+            ),
+        ],
+    )
+    def test_settings_with_unparseable_xml_metadata(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        setting: str,
+        metadata_type: str,
+        error: Exception,
+        expected: ProblemDetail,
+        expected_detail: str,
+    ) -> None:
+        unparseable = "<xml/>"
+        parse = SAMLMetadataParser.parse
+
+        def fail_on_unparseable(
+            parser: SAMLMetadataParser, xml_metadata: str
+        ) -> list[Any]:
+            if xml_metadata == unparseable:
+                raise error
+            return parse(parser, xml_metadata)
+
+        monkeypatch.setattr(SAMLMetadataParser, "parse", fail_on_unparseable)
+        settings: dict[str, Any] = {
+            "service_provider_xml_metadata": saml_strings.CORRECT_XML_WITH_ONE_SP,
+            "service_provider_private_key": saml_strings.PRIVATE_KEY,
+            setting: unparseable,
+        }
+
+        with pytest.raises(ProblemDetailException) as exc:
+            SAMLWebSSOAuthSettings(**settings)
+
+        assert exc.value.problem_detail == expected.detailed(
+            expected_detail.format(metadata_type=metadata_type)
+        )
+        assert [record.exc_info[1] for record in caplog.records if record.exc_info] == [
+            error
+        ]
+
     def test_no_settings_without_sp_private_key(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -630,6 +712,438 @@ class TestSAMLSettings:
         ]
         assert 2 == len(federated_identity_provider_entity_ids["options"])
 
+    @pytest.mark.parametrize(
+        "key, env_var, options",
+        [
+            pytest.param(
+                "promote_libraries",
+                ALLOW_PROMOTION_ENV_VAR,
+                ("Allow promotion", "Do not allow promotion"),
+                id="promotion",
+            ),
+            pytest.param(
+                "promote_label_from_relay_state",
+                ACCEPT_RELAY_STATE_PROMOTE_LABEL_ENV_VAR,
+                ("Accept a relay state label", "Ignore a relay state label"),
+                id="relay-state-label",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "env_value, expected_default_text",
+        [
+            pytest.param(
+                None,
+                "which is currently '{disallow}'. The {env_var} environment "
+                "variable can override it.",
+                id="built-in-default",
+            ),
+            pytest.param(
+                "maybe",
+                "which is currently '{disallow}'. The {env_var} environment "
+                "variable can override it.",
+                id="unrecognized-environment-uses-built-in-default",
+            ),
+            pytest.param(
+                "true",
+                "which is currently '{allow}' (set by the {env_var} environment "
+                "variable).",
+                id="environment-default",
+            ),
+            pytest.param(
+                "false",
+                "which is currently '{disallow}' (set by the {env_var} environment "
+                "variable).",
+                id="environment-default-matches-built-in",
+            ),
+        ],
+    )
+    def test_promotion_settings_state_current_default(
+        self,
+        db: DatabaseTransactionFixture,
+        monkeypatch_env: MonkeyPatchEnvFixture,
+        key: str,
+        env_var: str,
+        options: tuple[str, str],
+        env_value: str | None,
+        expected_default_text: str,
+    ) -> None:
+        """The form states the system-wide default in effect when it is shown."""
+        monkeypatch_env(env_var, env_value)
+
+        [setting] = [
+            setting
+            for setting in SAMLWebSSOAuthSettings.configuration_form(db.session)
+            if setting["key"] == key
+        ]
+
+        allow, disallow = options
+        assert expected_default_text.format(
+            allow=allow, disallow=disallow, env_var=env_var
+        ) in str(setting["description"])
+        assert setting["options"] == [
+            {"key": "", "label": "Use system-wide default"},
+            {"key": "true", "label": allow},
+            {"key": "false", "label": disallow},
+        ]
+
+    @pytest.mark.parametrize(
+        "key, inline_var, file_var, value, invalid_value, other_file_var",
+        [
+            pytest.param(
+                "service_provider_xml_metadata",
+                "PALACE_SAML_SP_METADATA",
+                "PALACE_SAML_SP_METADATA_FILE",
+                saml_strings.CORRECT_XML_WITH_ONE_SP,
+                saml_strings.INVALID_XML,
+                "PALACE_SAML_SP_PRIVATE_KEY_FILE",
+                id="metadata",
+            ),
+            pytest.param(
+                "service_provider_private_key",
+                "PALACE_SAML_SP_PRIVATE_KEY",
+                "PALACE_SAML_SP_PRIVATE_KEY_FILE",
+                saml_strings.PRIVATE_KEY,
+                saml_strings.INVALID_PRIVATE_KEY,
+                "PALACE_SAML_SP_METADATA_FILE",
+                id="private-key",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "source, expected_required, expected_status",
+        [
+            pytest.param(
+                None,
+                True,
+                "Required, because the environment does not provide a value. "
+                "Set {inline_var} or {file_var} in the environment to make this "
+                "setting optional.",
+                id="unset",
+            ),
+            pytest.param(
+                "inline",
+                False,
+                "Optional, because the {inline_var} environment variable provides "
+                "a value. Leave empty to use the environment's value, or enter "
+                "a value here to override it.",
+                id="inline",
+            ),
+            pytest.param(
+                "file",
+                False,
+                "Optional, because the {file_var} environment variable provides "
+                "a value. Leave empty to use the environment's value, or enter "
+                "a value here to override it.",
+                id="file",
+            ),
+            pytest.param(
+                "empty-file",
+                True,
+                "Required, because the environment does not provide a value. "
+                "Set {inline_var} or {file_var} in the environment to make this "
+                "setting optional.",
+                id="empty-file",
+            ),
+            pytest.param(
+                "inline-and-file",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="inline-and-file",
+            ),
+            pytest.param(
+                "missing-file",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="missing-file",
+            ),
+            pytest.param(
+                "undecodable-file",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="undecodable-file",
+            ),
+            pytest.param(
+                "invalid-inline",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="invalid-inline",
+            ),
+            pytest.param(
+                "invalid-file",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="invalid-file",
+            ),
+            pytest.param(
+                "other-setting-invalid",
+                True,
+                "Required, because the SAML Service Provider configuration in the "
+                "environment is not valid: ",
+                id="other-setting-invalid",
+            ),
+        ],
+    )
+    def test_service_provider_settings_state_whether_required(
+        self,
+        db: DatabaseTransactionFixture,
+        monkeypatch_env: MonkeyPatchEnvFixture,
+        tmp_path: Path,
+        key: str,
+        inline_var: str,
+        file_var: str,
+        value: str,
+        invalid_value: str,
+        other_file_var: str,
+        source: str | None,
+        expected_required: bool,
+        expected_status: str,
+    ) -> None:
+        """The form marks an SP setting required, and says why, given the environment when it is shown."""
+        value_file = tmp_path / "value"
+        value_file.write_text(value)
+        empty_file = tmp_path / "empty"
+        empty_file.write_text("")
+        undecodable_file = tmp_path / "undecodable"
+        undecodable_file.write_bytes(b"\xff\xfe\xfd")
+        invalid_file = tmp_path / "invalid"
+        invalid_file.write_text(invalid_value)
+        env = {
+            None: {},
+            "inline": {inline_var: value},
+            "file": {file_var: str(value_file)},
+            "empty-file": {file_var: str(empty_file)},
+            "inline-and-file": {inline_var: value, file_var: str(value_file)},
+            "missing-file": {file_var: str(tmp_path / "missing")},
+            "undecodable-file": {file_var: str(undecodable_file)},
+            "invalid-inline": {inline_var: invalid_value},
+            "invalid-file": {file_var: str(invalid_file)},
+            # The other setting's broken variable makes the whole
+            # configuration invalid, even though this value is valid.
+            "other-setting-invalid": {
+                inline_var: value,
+                other_file_var: str(tmp_path / "missing"),
+            },
+        }[source]
+        for var in (
+            "PALACE_SAML_SP_METADATA",
+            "PALACE_SAML_SP_METADATA_FILE",
+            "PALACE_SAML_SP_PRIVATE_KEY",
+            "PALACE_SAML_SP_PRIVATE_KEY_FILE",
+        ):
+            monkeypatch_env(var, env.get(var))
+
+        [setting] = [
+            setting
+            for setting in SAMLWebSSOAuthSettings.configuration_form(db.session)
+            if setting["key"] == key
+        ]
+
+        assert setting["required"] is expected_required
+        # A status for a broken environment ends with the reason.
+        status = str(setting["description"]).rpartition("<br><br>")[2]
+        assert status.startswith(
+            expected_status.format(inline_var=inline_var, file_var=file_var)
+        )
+
+    @pytest.mark.parametrize(
+        "key, env, expected_reason",
+        [
+            pytest.param(
+                "service_provider_xml_metadata",
+                {"PALACE_SAML_SP_METADATA_FILE": "{missing_file}"},
+                "PALACE_SAML_SP_METADATA_FILE",
+                id="missing-file",
+            ),
+            pytest.param(
+                "service_provider_xml_metadata",
+                {
+                    "PALACE_SAML_SP_METADATA": saml_strings.CORRECT_XML_WITH_ONE_SP,
+                    "PALACE_SAML_SP_METADATA_FILE": "{undecodable_file}",
+                },
+                "Cannot specify both PALACE_SAML_SP_METADATA_FILE and "
+                "PALACE_SAML_SP_METADATA",
+                id="inline-and-file",
+            ),
+            pytest.param(
+                "service_provider_xml_metadata",
+                {"PALACE_SAML_SP_METADATA_FILE": "{undecodable_file}"},
+                "can't decode",
+                id="undecodable-file",
+            ),
+            pytest.param(
+                "service_provider_private_key",
+                {"PALACE_SAML_SP_PRIVATE_KEY": saml_strings.INVALID_PRIVATE_KEY},
+                "Service Provider's Private Key (from environment) is not in a "
+                "valid format",
+                id="invalid-private-key",
+            ),
+            pytest.param(
+                "service_provider_xml_metadata",
+                {
+                    "PALACE_SAML_SP_METADATA": saml_strings.CORRECT_XML_WITH_ONE_SP,
+                    "PALACE_SAML_SP_PRIVATE_KEY_FILE": "{missing_file}",
+                },
+                "PALACE_SAML_SP_PRIVATE_KEY_FILE",
+                id="other-setting-invalid",
+            ),
+        ],
+    )
+    def test_service_provider_environment_check_reports_reason(
+        self,
+        db: DatabaseTransactionFixture,
+        monkeypatch_env: MonkeyPatchEnvFixture,
+        caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
+        key: str,
+        env: dict[str, str],
+        expected_reason: str,
+    ) -> None:
+        """A broken SP environment logs a warning and shows a description indicating the problem."""
+        undecodable_file = tmp_path / "undecodable"
+        undecodable_file.write_bytes(b"\xff\xfe\xfd")
+        paths = {
+            "missing_file": str(tmp_path / "missing"),
+            "undecodable_file": str(undecodable_file),
+        }
+        for var in (
+            "PALACE_SAML_SP_METADATA",
+            "PALACE_SAML_SP_METADATA_FILE",
+            "PALACE_SAML_SP_PRIVATE_KEY",
+            "PALACE_SAML_SP_PRIVATE_KEY_FILE",
+        ):
+            value = env.get(var)
+            monkeypatch_env(var, value.format(**paths) if value else None)
+        caplog.set_level(logging.WARNING)
+
+        [setting] = [
+            setting
+            for setting in SAMLWebSSOAuthSettings.configuration_form(db.session)
+            if setting["key"] == key
+        ]
+
+        assert setting["required"] is True
+        # Each SP setting checks the environment, so a configuration that fails
+        # to load logs one warning for each setting.
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+            and "SAML Service Provider configuration in the environment is not valid"
+            in record.getMessage()
+        ]
+        assert warnings
+        assert all(expected_reason in warning for warning in warnings)
+        # The form shows the description as HTML, so the reason is escaped.
+        assert html.escape(expected_reason) in str(setting["description"])
+
+    @pytest.mark.parametrize(
+        "environment",
+        [
+            pytest.param(
+                {"PALACE_SAML_SP_METADATA": saml_strings.CORRECT_XML_WITH_ONE_SP},
+                id="metadata",
+            ),
+            pytest.param(
+                {"PALACE_SAML_SP_PRIVATE_KEY": saml_strings.PRIVATE_KEY},
+                id="private-key",
+            ),
+            pytest.param(
+                {
+                    "PALACE_SAML_SP_METADATA": "<invalid>xml</invalid>",
+                    "PALACE_SAML_SP_PRIVATE_KEY": "wrong-key",
+                },
+                id="invalid",
+            ),
+        ],
+    )
+    def test_module_imports_with_service_provider_environment(
+        self,
+        monkeypatch_env: MonkeyPatchEnvFixture,
+        tmp_path: Path,
+        environment: dict[str, str],
+    ) -> None:
+        """The module imports when the environment provides SP settings.
+
+        Building the class builds the settings' descriptions, which check the
+        environment. A fresh interpreter is used, because the module is already
+        imported here and the environment check is cached.
+
+        Only the case's SP variables are set, and the interpreter runs in an
+        empty directory, so no ``.env`` file is read. Otherwise, an inherited
+        file variable alongside a case's inline value makes the getters fail
+        before the validators run, and the test passes anyway.
+        """
+        for name in (
+            METADATA_ENV_VAR,
+            METADATA_FILE_ENV_VAR,
+            PRIVATE_KEY_ENV_VAR,
+            PRIVATE_KEY_FILE_ENV_VAR,
+        ):
+            monkeypatch_env(name, environment.get(name))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import palace.manager.integration.patron_auth.saml.configuration.model",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_service_provider_environment_checked_once(
+        self,
+        db: DatabaseTransactionFixture,
+        monkeypatch_env: MonkeyPatchEnvFixture,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The form checks the SP environment only once per process."""
+        monkeypatch_env("PALACE_SAML_SP_METADATA", "<not-valid-xml")
+        monkeypatch_env("PALACE_SAML_SP_METADATA_FILE", None)
+        monkeypatch_env("PALACE_SAML_SP_PRIVATE_KEY", saml_strings.PRIVATE_KEY)
+        monkeypatch_env("PALACE_SAML_SP_PRIVATE_KEY_FILE", None)
+
+        def metadata_setting() -> dict[str, Any]:
+            [setting] = [
+                setting
+                for setting in SAMLWebSSOAuthSettings.configuration_form(db.session)
+                if setting["key"] == "service_provider_xml_metadata"
+            ]
+            # The description is built when the form is sent.
+            str(setting["description"])
+            return setting
+
+        def stack_traces() -> int:
+            return len([record for record in caplog.records if record.exc_info])
+
+        setting = metadata_setting()
+        assert setting["required"] is True
+        assert "is not valid" in str(setting["description"])
+        logged = stack_traces()
+        assert logged > 0
+
+        # A second build and send does not check the environment again.
+        metadata_setting()
+        assert stack_traces() == logged
+
+        # The form does not show an environment change until the cache is cleared.
+        monkeypatch_env("PALACE_SAML_SP_METADATA", saml_strings.CORRECT_XML_WITH_ONE_SP)
+        assert metadata_setting()["required"] is True
+
+        sp_environment_check.cache_clear()
+        setting = metadata_setting()
+        assert setting["required"] is False
+        assert "PALACE_SAML_SP_METADATA environment variable provides" in str(
+            setting["description"]
+        )
+
     def test_service_provider_mode_constraints(self):
         """Test that service_provider_strict_mode and service_provider_debug_mode enforce ge=0, le=1 constraints."""
         # Valid values should work (0 and 1)
@@ -724,7 +1238,7 @@ class TestSAMLSettings:
         with pytest.raises(ProblemDetailException) as exc_info:
             SAMLWebSSOAuthSettings(extra_data="{not valid json}")
         assert exc_info.value.problem_detail.uri == INVALID_CONFIGURATION_OPTION.uri
-        assert "'Extra Data' must be valid JSON" in (
+        assert "'Authorization Filter: Extra Data' must be valid JSON" in (
             exc_info.value.problem_detail.detail or ""
         )
 
@@ -1133,6 +1647,50 @@ class TestSAMLOneLoginConfiguration:
         onelogin_configuration.get_identity_providers.assert_called_once_with(db)
 
     @pytest.mark.parametrize(
+        "identity_providers, entity_id, expected_error, expected_message",
+        [
+            pytest.param(
+                IDENTITY_PROVIDERS,
+                "urn:mace:incommon:unknown.edu",
+                SAMLUnknownIdentityProviderError,
+                "There is no identity provider with entityID",
+                id="unknown-entity-id",
+            ),
+            pytest.param(
+                [IDENTITY_PROVIDERS[0], IDENTITY_PROVIDERS[0]],
+                IDENTITY_PROVIDERS[0].entity_id,
+                SAMLConfigurationError,
+                "There are multiple identity providers with entityID",
+                id="duplicate-entity-id",
+            ),
+        ],
+    )
+    def test_get_identity_provider_settings_raises_for_bad_entity_id(
+        self,
+        identity_providers: list[SAMLIdentityProviderMetadata],
+        entity_id: str,
+        expected_error: type[SAMLConfigurationError],
+        expected_message: str,
+    ) -> None:
+        """Each bad entity ID raises its own exact exception class.
+
+        An unknown entity ID is a mismatch between a client and us, so it raises
+        ``SAMLUnknownIdentityProviderError``. A duplicate entity ID is not a
+        mismatch, so it raises ``SAMLConfigurationError`` itself, not the subclass.
+        """
+        configuration = create_autospec(spec=SAMLWebSSOAuthSettings)
+        onelogin_configuration = SAMLOneLoginConfiguration(configuration)
+        onelogin_configuration.get_identity_providers = MagicMock(
+            return_value=identity_providers
+        )
+        db = create_autospec(spec=sqlalchemy.orm.session.Session)
+
+        with pytest.raises(expected_error, match=expected_message) as excinfo:
+            onelogin_configuration.get_identity_provider_settings(db, entity_id)
+
+        assert type(excinfo.value) is expected_error
+
+    @pytest.mark.parametrize(
         "service_provider,expected_result",
         [
             pytest.param(
@@ -1431,3 +1989,63 @@ class TestSAMLOneLoginConfiguration:
 
         # Assert
         assert result["sp"]["singleLogoutService"] == {}
+
+    @pytest.mark.parametrize(
+        "federated, non_federated, expected, expect_warning",
+        [
+            pytest.param(None, None, frozenset(), False, id="none"),
+            pytest.param(
+                ["https://fed-1.example", "https://fed-2.example"],
+                None,
+                frozenset({"https://fed-1.example", "https://fed-2.example"}),
+                False,
+                id="federated-only",
+            ),
+            pytest.param(
+                None,
+                saml_strings.CORRECT_XML_WITH_MULTIPLE_IDPS,
+                frozenset({saml_strings.IDP_1_ENTITY_ID, saml_strings.IDP_2_ENTITY_ID}),
+                False,
+                id="non-federated-only",
+            ),
+            pytest.param(
+                ["https://fed-1.example"],
+                saml_strings.CORRECT_XML_WITH_IDP_1,
+                frozenset({"https://fed-1.example", saml_strings.IDP_1_ENTITY_ID}),
+                False,
+                id="both",
+            ),
+            pytest.param(
+                ["https://fed-1.example"],
+                "<not-metadata",
+                frozenset({"https://fed-1.example"}),
+                True,
+                id="unparseable-non-federated-is-left-out",
+            ),
+        ],
+    )
+    def test_get_identity_provider_entity_ids(
+        self,
+        create_saml_configuration: Callable[..., SAMLWebSSOAuthSettings],
+        caplog: pytest.LogCaptureFixture,
+        federated: list[str] | None,
+        non_federated: str | None,
+        expected: frozenset[str],
+        expect_warning: bool,
+    ) -> None:
+        # model_copy skips validation, so the setting can hold unparseable XML,
+        # as it could if stored before validation was added.
+        settings = create_saml_configuration().model_copy(
+            update={
+                "federated_identity_provider_entity_ids": federated,
+                "non_federated_identity_provider_xml_metadata": non_federated,
+            }
+        )
+        caplog.set_level(logging.WARNING)
+
+        result = SAMLOneLoginConfiguration(settings).get_identity_provider_entity_ids()
+
+        assert result == expected
+        assert (
+            "Unable to parse the non-federated IdP metadata" in caplog.text
+        ) is expect_warning

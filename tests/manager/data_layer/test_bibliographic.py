@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import pytest
 from freezegun import freeze_time
-from sqlalchemy import select
 
 from palace.util.datetime_helpers import utc_now
 from palace.util.exceptions import PalaceValueError
@@ -14,25 +13,37 @@ from palace.util.exceptions import PalaceValueError
 from palace.manager.core.classifier import NO_NUMBER, NO_VALUE
 from palace.manager.data_layer.bibliographic import (
     _BASIC_EDITION_FIELDS,
+    _PERIODICAL_FIELDS,
     BibliographicData,
 )
 from palace.manager.data_layer.circulation import CirculationData
 from palace.manager.data_layer.contributor import ContributorData
+from palace.manager.data_layer.format import FormatData
 from palace.manager.data_layer.identifier import IdentifierData
 from palace.manager.data_layer.link import LinkData
 from palace.manager.data_layer.measurement import MeasurementData
+from palace.manager.data_layer.periodical import PeriodicalData
 from palace.manager.data_layer.policy.replacement import ReplacementPolicy
 from palace.manager.data_layer.subject import SubjectData
+from palace.manager.sqlalchemy.constants import DataSourceConstants
 from palace.manager.sqlalchemy.model.classification import Subject
 from palace.manager.sqlalchemy.model.contributor import Contributor
-from palace.manager.sqlalchemy.model.coverage import CoverageRecord
 from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.identifier import Identifier
-from palace.manager.sqlalchemy.model.licensing import RightsStatus
+from palace.manager.sqlalchemy.model.licensing import (
+    DeliveryMechanism,
+    RightsStatus,
+)
 from palace.manager.sqlalchemy.model.measurement import Measurement
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+    SerialType,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation
 from palace.manager.sqlalchemy.model.work import Work
+from palace.manager.util.json import json_hash
 from tests.fixtures.database import DatabaseTransactionFixture
 from tests.mocks.mock import LogCaptureHandler
 
@@ -451,6 +462,92 @@ class TestBibliographicData:
         bibliographic = BibliographicData(data_source_name=DataSource.OCLC)
         assert None == bibliographic.medium
 
+        # Nothing is assumed about a periodical either. The unresolved
+        # periodical and the resolved fields alongside it all start empty, and
+        # so do the series fields, which are unaffected by them.
+        assert bibliographic.periodical is None
+        assert bibliographic.periodical_id is None
+        assert bibliographic.periodical_volume_id is None
+        assert bibliographic.issue_position is None
+        assert bibliographic.series is None
+        assert bibliographic.series_position is None
+
+    def test_periodical(self) -> None:
+        # A PeriodicalData is carried through unchanged.
+        periodical = PeriodicalData(
+            serial_type=SerialType.MAGAZINE, title="Harper's Magazine"
+        )
+        bibliographic = BibliographicData(
+            data_source_name=DataSource.OCLC, periodical=periodical
+        )
+        assert bibliographic.periodical == periodical
+
+        # It is part of the bibliographic data, so a change to it is a change
+        # worth re-importing.
+        without = BibliographicData(data_source_name=DataSource.OCLC)
+        assert without.calculate_hash() != bibliographic.calculate_hash()
+
+    def test_unset_periodical_fields_are_left_out_of_the_hash(self) -> None:
+        # A title that is not an issue of anything hashes as though the
+        # periodical fields were not there at all, so adding them does not
+        # invalidate every fingerprint already stored.
+        bibliographic = BibliographicData(
+            data_source_name=DataSource.OCLC, title="A book"
+        )
+        assert _PERIODICAL_FIELDS <= bibliographic.fields_excluded_from_hash()
+
+        without_the_fields = json_hash(
+            bibliographic.model_dump(
+                mode="json",
+                exclude={"created_at", "updated_at", "circulation"}
+                | _PERIODICAL_FIELDS,
+            )
+        )
+        assert bibliographic.calculate_hash() == without_the_fields
+
+    def test_set_periodical_fields_are_kept_in_the_hash(self) -> None:
+        # An issue does carry them, so a change to one is still a change worth
+        # re-importing. Each field is judged on its own.
+        bibliographic = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            title="An issue",
+            periodical=PeriodicalData(title="Harper's Magazine"),
+            issue_position=3,
+        )
+        excluded = bibliographic.fields_excluded_from_hash()
+        assert "periodical" not in excluded
+        assert "issue_position" not in excluded
+        # The two that are still unset stay out.
+        assert "periodical_id" in excluded
+        assert "periodical_volume_id" in excluded
+
+        third_issue = bibliographic.calculate_hash()
+        bibliographic.issue_position = 4
+        fourth_issue = bibliographic.calculate_hash()
+
+        # Clearing a field puts it back out of the hash, and losing the value
+        # is itself a change, so that is still detected too.
+        bibliographic.issue_position = None
+        assert "issue_position" in bibliographic.fields_excluded_from_hash()
+        no_issue = bibliographic.calculate_hash()
+
+        assert len({third_issue, fourth_issue, no_issue}) == 3
+
+    def test_issue_position_accepts_a_decimal(self) -> None:
+        # An importer resolves a PeriodicalData by assigning to the fields the
+        # edition is updated from, so a decimal issue position has to survive
+        # that assignment rather than fail validation.
+        bibliographic = BibliographicData(data_source_name=DataSource.OCLC)
+        bibliographic.issue_position = 14.1
+        assert bibliographic.issue_position == 14.1
+
+        assert (
+            BibliographicData(
+                data_source_name=DataSource.OCLC, issue_position=14.1
+            ).issue_position
+            == 14.1
+        )
+
     def test_from_edition(self, db: DatabaseTransactionFixture):
         session = db.session
 
@@ -490,6 +587,133 @@ class TestBibliographicData:
         edition.series_position = 0
         bibliographic = BibliographicData.from_edition(edition)
         assert edition.series_position == bibliographic.series_position
+
+    def test_update_takes_the_periodical_link_whole(self) -> None:
+        # The three periodical fields describe one membership, so a source
+        # that names a magazine brings its own volume with it. Choosing them
+        # one at a time would leave one magazine paired with another's volume.
+        first = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=1,
+            periodical_volume_id=10,
+            issue_position=3,
+        )
+        second = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=2,
+        )
+
+        first.update(second)
+
+        assert first.periodical_id == 2
+        # Magazine 1's volume did not survive onto magazine 2.
+        assert first.periodical_volume_id is None
+        assert first.issue_position is None
+
+    def test_update_ignores_a_periodical_link_with_no_periodical(self) -> None:
+        # A source that does not name a magazine contributes none of the
+        # three, even when it set one of the others on its own.
+        first = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            periodical_id=1,
+            periodical_volume_id=10,
+            issue_position=3,
+        )
+        second = BibliographicData(
+            data_source_name=DataSource.OCLC,
+            issue_position=99,
+        )
+
+        first.update(second)
+
+        assert first.periodical_id == 1
+        assert first.periodical_volume_id == 10
+        assert first.issue_position == 3
+
+    def test_apply_takes_the_periodical_link_whole(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The same rule on the way out to an Edition.
+        periodical = Periodical(title="The Palace Review")
+        other = Periodical(title="The Palace Quarterly")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, other, volume])
+        db.session.flush()
+
+        edition = db.edition()
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            periodical_id=other.id,
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id == other.id
+        # The first magazine's volume did not come along.
+        assert edition.periodical_volume_id is None
+        assert edition.issue_position is None
+
+    def test_apply_leaves_a_periodical_link_alone_when_no_periodical_is_named(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An ordinary import describes part of a title. Saying nothing about
+        # magazines is not the same as saying this is not an issue of one, so
+        # the existing link stays.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        edition = db.edition()
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=edition.data_source.name,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            title="A new title from a feed that knows nothing of magazines",
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id == periodical.id
+        assert edition.periodical_volume_id == volume.id
+        assert edition.issue_position == 3
+
+    def test_apply_clears_a_periodical_link_for_a_combined_presentation_edition(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The combined presentation edition has already merged every source,
+        # so naming no magazine there means no source names one. The link is
+        # cleared rather than left standing.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1")
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        edition = db.edition(
+            data_source_name=DataSourceConstants.PRESENTATION_EDITION,
+        )
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        bibliographic = BibliographicData(
+            data_source_name=DataSourceConstants.PRESENTATION_EDITION,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+        )
+        bibliographic.apply(db.session, edition, collection=None)
+
+        assert edition.periodical_id is None
+        assert edition.periodical_volume_id is None
+        assert edition.issue_position is None
 
     def test_update(self, db: DatabaseTransactionFixture):
         # Tests that BibliographicData.update correctly prefers new fields to old, unless
@@ -713,21 +937,6 @@ class TestBibliographicData:
         assert edition_new.imprint == edition_old.imprint
         assert edition_new.published == edition_old.published
         assert edition_new.issued == edition_old.issued
-
-    def test_apply_does_not_create_coverage_records(
-        self, db: DatabaseTransactionFixture
-    ):
-        edition, pool = db.edition(with_license_pool=True)
-
-        bibliographic = BibliographicData(
-            data_source_name=DataSource.OVERDRIVE, title=db.fresh_str()
-        )
-
-        bibliographic.apply(db.session, edition, pool.collection)
-
-        # No coverage records were created.
-        records = db.session.scalars(select(CoverageRecord)).all()
-        assert len(records) == 0
 
     def test_apply_no_changes_needed(self, db: DatabaseTransactionFixture):
         edition, pool = db.edition(with_license_pool=True)
@@ -1003,6 +1212,131 @@ class TestBibliographicData:
 
         assert [link2, link5, link4, link3] == filtered_links
 
+    def _bibliographic_for_pwid(
+        self,
+        db: DatabaseTransactionFixture,
+        medium: str | None = None,
+        published: datetime.date | None = None,
+        title: str = "The Palace Review",
+        issue_position: int | float | None = None,
+        periodical_volume_id: int | None = None,
+    ) -> BibliographicData:
+        return BibliographicData(
+            data_source_name=DataSource.GUTENBERG,
+            primary_identifier_data=IdentifierData.from_identifier(db.identifier()),
+            title=title,
+            medium=medium,
+            published=published,
+            issue_position=issue_position,
+            periodical_volume_id=periodical_volume_id,
+            contributors=[
+                ContributorData(
+                    sort_name="Palace, Editors",
+                    roles=[Contributor.Role.PRIMARY_AUTHOR],
+                )
+            ],
+        )
+
+    def test_calculate_permanent_work_id_matches_the_edition(
+        self, db: DatabaseTransactionFixture
+    ):
+        # BibliographicData and Edition have to work out the same permanent
+        # work ID for the same item, whatever the medium.
+        for medium in (
+            Edition.BOOK_MEDIUM,
+            Edition.AUDIO_MEDIUM,
+            Edition.MUSIC_MEDIUM,
+            Edition.VIDEO_MEDIUM,
+            Edition.IMAGE_MEDIUM,
+            Edition.COURSEWARE_MEDIUM,
+        ):
+            bibliographic = self._bibliographic_for_pwid(db, medium=medium)
+            edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+            edition.medium = medium
+            edition.calculate_permanent_work_id()
+
+            assert (
+                bibliographic.calculate_permanent_work_id(db.session)
+                == edition.permanent_work_id
+            )
+
+        # A periodical is the one medium where BibliographicData reads more
+        # than the medium, so it is the one most likely to drift away from
+        # what Edition works out.
+        published = datetime.date(2024, 3, 1)
+        issue = self._bibliographic_for_pwid(
+            db, medium=Edition.PERIODICAL_MEDIUM, published=published
+        )
+        edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+        edition.medium = Edition.PERIODICAL_MEDIUM
+        edition.published = published
+        edition.calculate_permanent_work_id()
+
+        assert (
+            issue.calculate_permanent_work_id(db.session) == edition.permanent_work_id
+        )
+
+        # The harder case: an issue with no date at all, told apart by where it
+        # sits in its volume. Both sides have to look the volume up and name it
+        # the same way.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        undated = self._bibliographic_for_pwid(
+            db,
+            medium=Edition.PERIODICAL_MEDIUM,
+            issue_position=3,
+            periodical_volume_id=volume.id,
+        )
+        edition = db.edition(title="The Palace Review", authors="Palace, Editors")
+        edition.medium = Edition.PERIODICAL_MEDIUM
+        edition.set_periodical(periodical, volume, issue_position=3)
+        edition.calculate_permanent_work_id()
+
+        assert (
+            undated.calculate_permanent_work_id(db.session) == edition.permanent_work_id
+        )
+
+        # And the position really did reach the ID: an issue of the same
+        # periodical with no position and no date falls back to the bare
+        # category, so the two cannot come out the same. Without this, the
+        # assertion above would hold even if both sides ignored the volume.
+        bare = self._bibliographic_for_pwid(db, medium=Edition.PERIODICAL_MEDIUM)
+        assert undated.permanent_work_id != bare.calculate_permanent_work_id(db.session)
+
+    def test_calculate_permanent_work_id_without_a_medium(
+        self, db: DatabaseTransactionFixture
+    ):
+        # With no medium we fall back to treating the item as a book, which is
+        # what this did before it looked at the medium at all.
+        no_medium = self._bibliographic_for_pwid(db, medium=None)
+        book = self._bibliographic_for_pwid(db, medium=Edition.BOOK_MEDIUM)
+
+        assert no_medium.calculate_permanent_work_id(
+            db.session
+        ) == book.calculate_permanent_work_id(db.session)
+
+    def test_calculate_permanent_work_id_for_issues_of_a_periodical(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Twelve issues of one periodical, told apart by their publication date.
+        permanent_work_ids = set()
+        for month in range(1, 13):
+            issue = self._bibliographic_for_pwid(
+                db,
+                medium=Edition.PERIODICAL_MEDIUM,
+                published=datetime.date(2024, month, 1),
+            )
+            permanent_work_ids.add(issue.calculate_permanent_work_id(db.session))
+
+        assert len(permanent_work_ids) == 12
+
+        # A periodical is not grouped with a book of the same name.
+        book = self._bibliographic_for_pwid(db, medium=Edition.BOOK_MEDIUM)
+        assert book.calculate_permanent_work_id(db.session) not in permanent_work_ids
+
     def test_associate_with_identifiers_based_on_permanent_work_id(
         self, db: DatabaseTransactionFixture
     ):
@@ -1164,6 +1498,76 @@ class TestBibliographicData:
         same_time_changed.apply(db.session, edition, None)
         assert edition.updated_at == now
         assert edition.updated_at_data_hash == same_time_changed.calculate_hash()
+
+    def test_calculate_hash_excludes_circulation_including_formats(self) -> None:
+        """The delivery formats do not influence the bibliographic fingerprint.
+
+        They are tracked by ``CirculationData``'s own fingerprint instead. Every
+        importer carries one ``CirculationData`` per title and dispatches a single
+        apply, so a format change is detected there -- see
+        ``OverdriveImporter._process_book`` and ``opds/importer.py``. Folding formats
+        in here would instead change the fingerprint of every record in every license
+        source, forcing a one-time re-save across all of them for no added coverage.
+        """
+
+        def bibliographic_with(formats: list[FormatData]) -> BibliographicData:
+            return BibliographicData(
+                data_source_name=DataSource.OVERDRIVE,
+                title="Test Title",
+                circulation=CirculationData(
+                    data_source_name=DataSource.OVERDRIVE,
+                    primary_identifier_data=IdentifierData(
+                        type=Identifier.OVERDRIVE_ID, identifier="overdrive-id"
+                    ),
+                    formats=formats,
+                ),
+            )
+
+        epub_adobe = FormatData(
+            content_type=Representation.EPUB_MEDIA_TYPE,
+            drm_scheme=DeliveryMechanism.ADOBE_DRM,
+        )
+
+        # Gaining a format leaves the bibliographic fingerprint untouched...
+        assert (
+            bibliographic_with([]).calculate_hash()
+            == bibliographic_with([epub_adobe]).calculate_hash()
+        )
+
+        # ...because the circulation fingerprint is what notices.
+        no_formats = bibliographic_with([]).circulation
+        one_format = bibliographic_with([epub_adobe]).circulation
+        assert no_formats is not None and one_format is not None
+        assert no_formats.calculate_hash() != one_format.calculate_hash()
+
+    @pytest.mark.parametrize(
+        "urn",
+        [
+            pytest.param("urn:issn:03178471", id="issn_urn"),
+            pytest.param(
+                "urn:librarysimplified.org/terms/id/ISSN/03178471",
+                id="palace_urn",
+            ),
+        ],
+    )
+    def test_apply_with_issn_urn_identifier(
+        self, db: DatabaseTransactionFixture, urn: str
+    ) -> None:
+        # A publication identified by an ISSN imports whichever way its URN is
+        # written. The row is stored in canonical form, so the identifier
+        # parsed out of the URN has to be canonical too, or the two disagree
+        # and the publication is rejected.
+        bibliographic = BibliographicData(
+            data_source_name=DataSource.GUTENBERG,
+            primary_identifier_data=IdentifierData.parse_urn(urn),
+            title="A Magazine",
+        )
+        edition, _ = bibliographic.edition(db.session)
+        updated_edition, _ = bibliographic.apply(db.session, edition, None)
+
+        assert "A Magazine" == updated_edition.title
+        assert Identifier.ISSN == updated_edition.primary_identifier.type
+        assert "0317-8471" == updated_edition.primary_identifier.identifier
 
     def test_validate_primary_identifier_case_insensitive(
         self, db: DatabaseTransactionFixture

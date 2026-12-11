@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     # This is needed during type checking so we have the
     # types of related models.
     from palace.manager.sqlalchemy.model.classification import Classification
-    from palace.manager.sqlalchemy.model.coverage import CoverageRecord
     from palace.manager.sqlalchemy.model.credential import Credential
     from palace.manager.sqlalchemy.model.customlist import CustomList
     from palace.manager.sqlalchemy.model.edition import Edition
@@ -28,6 +27,7 @@ if TYPE_CHECKING:
         LicensePoolDeliveryMechanism,
     )
     from palace.manager.sqlalchemy.model.measurement import Measurement
+    from palace.manager.sqlalchemy.model.periodical import Periodical
     from palace.manager.sqlalchemy.model.resource import Hyperlink, Resource
 
 
@@ -54,11 +54,6 @@ class DataSource(Base, HasSessionCache, DataSourceConstants):
         "Edition", back_populates="data_source", uselist=True
     )
 
-    # One DataSource can generate many CoverageRecords.
-    coverage_records: Mapped[list[CoverageRecord]] = relationship(
-        "CoverageRecord", back_populates="data_source"
-    )
-
     # One DataSource can generate many IDEquivalencies.
     id_equivalencies: Mapped[list[Equivalency]] = relationship(
         "Equivalency", back_populates="data_source"
@@ -72,6 +67,12 @@ class DataSource(Base, HasSessionCache, DataSourceConstants):
     # One DataSource can provide many Hyperlinks.
     links: Mapped[list[Hyperlink]] = relationship(
         "Hyperlink", back_populates="data_source"
+    )
+
+    # One DataSource can provide many Periodicals. This records where the
+    # metadata came from; it is not part of a Periodical's identity.
+    periodicals: Mapped[list[Periodical]] = relationship(
+        "Periodical", back_populates="data_source"
     )
 
     # One DataSource can provide many Resources.

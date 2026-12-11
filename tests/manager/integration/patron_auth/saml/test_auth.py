@@ -7,12 +7,16 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from freezegun import freeze_time
+from onelogin.saml2.errors import OneLogin_Saml2_Error
 from onelogin.saml2.utils import OneLogin_Saml2_Utils, OneLogin_Saml2_XML
 from onelogin.saml2.xmlparser import fromstring
 
 from palace.util.datetime_helpers import datetime_utc
 
 from palace.manager.integration.patron_auth.saml.auth import (
+    SAML_GENERIC_ERROR,
+    SAML_INCORRECT_RESPONSE,
+    SAML_UNKNOWN_IDENTITY_PROVIDER,
     SAMLAuthenticationManager,
     SAMLAuthenticationManagerFactory,
 )
@@ -42,6 +46,11 @@ from palace.manager.integration.patron_auth.saml.metadata.parser import (
 from palace.manager.util import base64
 from palace.manager.util.problem_detail import ProblemDetail
 from tests.fixtures.api_controller import ControllerFixture
+from tests.fixtures.saml import (
+    KEY_INFO_KEY_NAME,
+    KEY_INFO_RETRIEVAL_METHOD_WITHOUT_TYPE,
+    encode_saml_response,
+)
 from tests.mocks import saml_strings
 
 SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS = SAMLServiceProviderMetadata(
@@ -84,6 +93,8 @@ IDENTITY_PROVIDERS = [
 
 
 class TestSAMLAuthenticationManager:
+    IDP_ENTITY_ID = "http://idp.hilbertteam.net/idp/shibboleth"
+
     @pytest.mark.parametrize(
         "service_provider, identity_providers",
         [
@@ -296,6 +307,7 @@ class TestSAMLAuthenticationManager:
         identity_provider_entity_id: str,
         strict_mode: bool,
         acs_selection_policy: SAMLACSSelectionPolicy = SAMLACSSelectionPolicy.FIRST_INDEX,
+        service_provider: SAMLServiceProviderMetadata = SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS,
     ) -> SAMLAuthenticationManager:
         """Build a manager whose SP asserts saml_strings.SP_ACS_URL."""
         identity_providers = [
@@ -309,10 +321,78 @@ class TestSAMLAuthenticationManager:
             service_provider_acs_selection_policy=acs_selection_policy,
         )
         onelogin_configuration = create_mock_onelogin_configuration(
-            SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS, identity_providers, configuration
+            service_provider, identity_providers, configuration
         )
 
         return SAMLAuthenticationManager(onelogin_configuration, SAMLSubjectParser())
+
+    def test_start_authentication_unknown_identity_provider(
+        self,
+        controller_fixture: ControllerFixture,
+        create_mock_onelogin_configuration: Callable[..., SAMLOneLoginConfiguration],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An entity ID that is not configured gets a 400, logged as a warning."""
+        caplog.set_level(logging.WARNING)
+        unknown_entity_id = "urn:mace:incommon:unknown.edu"
+        onelogin_configuration = create_mock_onelogin_configuration(
+            SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS, IDENTITY_PROVIDERS
+        )
+        authentication_manager = SAMLAuthenticationManager(
+            onelogin_configuration, SAMLSubjectParser()
+        )
+
+        with controller_fixture.app.test_request_context("/"):
+            result = authentication_manager.start_authentication(
+                controller_fixture.db.session, unknown_entity_id, ""
+            )
+
+        assert isinstance(result, ProblemDetail)
+        assert result.uri == SAML_UNKNOWN_IDENTITY_PROVIDER.uri
+        assert result.status_code == 400
+        assert result.detail == SAML_UNKNOWN_IDENTITY_PROVIDER.detail
+        assert unknown_entity_id not in str(result.detail)
+
+        [record] = [r for r in caplog.records if unknown_entity_id in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert record.exc_info is None
+
+    def test_start_authentication_onelogin_error(
+        self,
+        controller_fixture: ControllerFixture,
+        create_mock_onelogin_configuration: Callable[..., SAMLOneLoginConfiguration],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A OneLogin error is logged in full, but the client gets only the fixed detail."""
+        caplog.set_level(logging.ERROR)
+        error_text = "Invalid dict settings: sp_cert_not_found_and_required"
+        onelogin_configuration = create_mock_onelogin_configuration(
+            SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS, IDENTITY_PROVIDERS
+        )
+        authentication_manager = SAMLAuthenticationManager(
+            onelogin_configuration, SAMLSubjectParser()
+        )
+
+        with (
+            controller_fixture.app.test_request_context("/"),
+            patch.object(
+                authentication_manager,
+                "_get_auth_object",
+                side_effect=OneLogin_Saml2_Error(error_text),
+            ),
+        ):
+            result = authentication_manager.start_authentication(
+                controller_fixture.db.session, saml_strings.IDP_1_ENTITY_ID, ""
+            )
+
+        assert isinstance(result, ProblemDetail)
+        assert result.uri == SAML_GENERIC_ERROR.uri
+        assert result.detail == SAML_GENERIC_ERROR.detail
+        assert error_text not in str(result.detail)
+
+        [record] = caplog.records
+        assert record.exc_info is not None
+        assert error_text in str(record.exc_info[1])
 
     @pytest.mark.parametrize(
         "service_provider",
@@ -717,6 +797,82 @@ class TestSAMLAuthenticationManager:
         if expected_warning:
             assert saml_strings.SP_ACS_URL in caplog.text
             assert "http://localhost/SAML2/POST" in caplog.text
+
+    @pytest.mark.parametrize(
+        "service_provider, saml_response",
+        [
+            pytest.param(
+                SERVICE_PROVIDER_WITH_SIGNED_REQUESTS,
+                encode_saml_response(
+                    IDP_ENTITY_ID,
+                    encrypted_assertion_key_info=KEY_INFO_RETRIEVAL_METHOD_WITHOUT_TYPE,
+                ),
+                id="missing-key-attributes-key-error",
+            ),
+            pytest.param(
+                SERVICE_PROVIDER_WITH_SIGNED_REQUESTS,
+                encode_saml_response(
+                    IDP_ENTITY_ID, encrypted_assertion_key_info=KEY_INFO_KEY_NAME
+                ),
+                id="undecryptable-xmlsec-error",
+            ),
+            pytest.param(
+                SERVICE_PROVIDER_WITH_SIGNED_REQUESTS,
+                encode_saml_response(IDP_ENTITY_ID, encrypted_assertion_key_info=""),
+                id="empty-key-info-validation-error",
+            ),
+            pytest.param(
+                SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS,
+                encode_saml_response(
+                    IDP_ENTITY_ID, encrypted_assertion_key_info=KEY_INFO_KEY_NAME
+                ),
+                id="no-private-key-onelogin-error",
+            ),
+            pytest.param(
+                SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS,
+                "encoded",
+                id="not-xml",
+            ),
+            pytest.param(
+                SERVICE_PROVIDER_WITH_UNSIGNED_REQUESTS,
+                "é",
+                id="not-base64",
+            ),
+        ],
+    )
+    def test_finish_authentication_rejects_unprocessable_response(
+        self,
+        controller_fixture: ControllerFixture,
+        create_saml_configuration: Callable[..., SAMLWebSSOAuthSettings],
+        create_mock_onelogin_configuration: Callable[..., SAMLOneLoginConfiguration],
+        caplog: pytest.LogCaptureFixture,
+        service_provider: SAMLServiceProviderMetadata,
+        saml_response: str,
+    ) -> None:
+        """An unreadable response is rejected instead of failing the request.
+
+        Unreadable means OneLogin raises while reading it, for example on an
+        encrypted assertion it cannot decrypt.
+        """
+        caplog.set_level(logging.ERROR)
+        authentication_manager = self._create_authentication_manager(
+            create_saml_configuration,
+            create_mock_onelogin_configuration,
+            self.IDP_ENTITY_ID,
+            strict_mode=False,
+            service_provider=service_provider,
+        )
+
+        with controller_fixture.app.test_request_context(
+            "/SAML2/POST", data={"SAMLResponse": saml_response}
+        ):
+            result = authentication_manager.finish_authentication(
+                controller_fixture.db.session, self.IDP_ENTITY_ID
+            )
+
+        assert isinstance(result, ProblemDetail)
+        assert result.uri == SAML_INCORRECT_RESPONSE.uri
+        assert "Unable to process a SAML response" in caplog.text
 
     def test_finish_authentication_failure_logs_acs_endpoints(
         self,

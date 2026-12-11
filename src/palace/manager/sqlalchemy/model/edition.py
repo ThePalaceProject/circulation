@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal, overload
 
 from sqlalchemy import (
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Integer,
     String,
     Unicode,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSON
 from sqlalchemy.ext.mutable import MutableDict
@@ -24,6 +26,7 @@ from sqlalchemy.orm import Mapped, Query, relationship
 from sqlalchemy.orm.session import Session
 
 from palace.util.datetime_helpers import utc_now
+from palace.util.exceptions import PalaceValueError
 
 from palace.manager.data_layer.policy.presentation import (
     PresentationCalculationPolicy,
@@ -46,6 +49,10 @@ from palace.manager.util.permanent_work_id import WorkIDCalculator
 
 if TYPE_CHECKING:
     from palace.manager.sqlalchemy.model.customlist import CustomListEntry
+    from palace.manager.sqlalchemy.model.periodical import (
+        Periodical,
+        PeriodicalVolume,
+    )
     from palace.manager.sqlalchemy.model.resource import Resource
     from palace.manager.sqlalchemy.model.work import Work
 
@@ -121,6 +128,100 @@ class Edition(Base, EditionConstants):
     series = Column(Unicode, index=True)
     series_position = Column(Integer)
 
+    # When this Edition is an issue of a magazine, journal or newspaper,
+    # the following five fields (periodical_id, periodical,
+    # periodical_volume_id, periodical_volume, and issue_position) define
+    # the periodical relationship.
+    #
+    # They are separate from `series` and `series_position` above, which
+    # are left alone: a book that is part of a series is not a serial, and
+    # nothing about those two columns changes.
+    periodical_id = Column(Integer, ForeignKey("periodicals.id"), nullable=True)
+    periodical: Mapped[Periodical | None] = relationship(
+        "Periodical", back_populates="editions"
+    )
+
+    periodical_volume_id = Column(
+        Integer,
+        ForeignKey("periodical_volumes.id"),
+        nullable=True,
+    )
+    periodical_volume: Mapped[PeriodicalVolume | None] = relationship(
+        "PeriodicalVolume", back_populates="editions"
+    )
+
+    # Where this issue sorts within its volume. Not indexed on its own:
+    # issues are only ever ordered within a periodical or a volume, so this
+    # column alone would not serve that lookup, and it is NULL for nearly
+    # every row in a very large table. `series_position` is not indexed
+    # either. An ordered lookup would want a composite index on
+    # (periodical_volume_id, issue_position).
+    #
+    # Not a whole number: an issue that sits between two numbered issues (a
+    # half issue, #14.1) needs a fraction to sort in the right place, and the
+    # feed profile allows one. Double precision rather than numeric because a
+    # position arrives from a feed as a JSON number and stays an `int | float`
+    # all the way through the parser and the data layer; it is only ever
+    # compared and ordered, never added up, so there is nothing to gain by
+    # converting it at every boundary.
+    issue_position = Column(Float)
+
+    # A volume only means anything together with its periodical: an issue is
+    # in a volume *of* a magazine. Without the periodical, `Work.periodical`
+    # would be None for an issue that plainly belongs to one.
+    __table_args__ = (
+        CheckConstraint(
+            "periodical_volume_id IS NULL OR periodical_id IS NOT NULL",
+            name="ck_editions_periodical_volume_requires_periodical",
+        ),
+        # Both of these are partial on the column being set. Every lookup
+        # through them is for a particular magazine or volume, so the rows
+        # where the column is NULL can never be returned, and on this table
+        # that is nearly every row: `editions` is overwhelmingly books, which
+        # belong to no periodical. A plain index would carry an entry per book
+        # for no reader, and building it would read and write the whole table
+        # during the migration.
+        Index(
+            "ix_editions_periodical_id",
+            "periodical_id",
+            postgresql_where=text("periodical_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_editions_periodical_volume_id",
+            "periodical_volume_id",
+            postgresql_where=text("periodical_volume_id IS NOT NULL"),
+        ),
+        # A magazine takes its cover from its most recent issue that has one.
+        # That lookup runs once per issue imported, so without an index it
+        # reads and sorts every covered issue in the magazine and the work
+        # grows with the magazine's back catalogue.
+        #
+        # Partial on both `periodical_id IS NOT NULL` and `cover_id IS NOT
+        # NULL`, which keeps it to the rows the lookup can ever return:
+        # covered issues of a magazine. The `periodical_id` half is what makes
+        # it small -- almost no edition is an issue at all, while a great many
+        # ordinary books have covers.
+        #
+        # It cannot order by the volume's position, which lives in
+        # `periodical_volumes`, so it does not remove the sort outright -- it
+        # narrows the rows to one magazine's covered issues and lets Postgres
+        # read them newest first, sorting only within a published date rather
+        # than across the whole magazine.
+        #
+        # That last part is where the saving comes from, so it does not apply
+        # to a magazine where no issue has a publication date: every row then
+        # lands in one group and the full sort comes back. See the migration
+        # for the measurements.
+        Index(
+            "ix_editions_periodical_cover",
+            "periodical_id",
+            text("published DESC NULLS LAST"),
+            text("issue_position DESC NULLS LAST"),
+            text("id DESC"),
+            postgresql_where=text("periodical_id IS NOT NULL AND cover_id IS NOT NULL"),
+        ),
+    )
+
     # This is not a foreign key per se; it's a calculated UUID-like
     # identifier for this work based on its title and author, used to
     # group together different editions of the same work.
@@ -175,6 +276,46 @@ class Edition(Base, EditionConstants):
 
     # Hash of the BibliographicData last used to create/update this Edition.
     updated_at_data_hash = Column(String, default=None)
+
+    def set_periodical(
+        self,
+        periodical: Periodical | None,
+        volume: PeriodicalVolume | None = None,
+        issue_position: int | float | None = None,
+    ) -> None:
+        """Record that this Edition is an issue of a periodical.
+
+        Set the three periodical fields through this method rather than one at
+        a time, so they cannot end up disagreeing with each other.
+
+        :param periodical: The magazine, journal or newspaper this edition is
+            an issue of. Pass None to clear all three fields.
+        :param volume: The volume of that periodical this issue belongs to.
+        :param issue_position: Where this issue sorts within its volume. May
+            be a fraction, for an issue that sits between two numbered ones.
+        :raises PalaceValueError: If a volume is given without a periodical,
+            or if the volume belongs to a different periodical.
+        """
+        if periodical is None:
+            if volume is not None:
+                raise PalaceValueError(
+                    "Can't put an edition in a periodical volume "
+                    "without also giving it a periodical."
+                )
+            self.periodical = None
+            self.periodical_volume = None
+            self.issue_position = None
+            return
+
+        if volume is not None and volume.periodical != periodical:
+            raise PalaceValueError(
+                f"Periodical volume {volume.label!r} belongs to a different "
+                f"periodical than {periodical.title!r}."
+            )
+
+        self.periodical = periodical
+        self.periodical_volume = volume
+        self.issue_position = issue_position
 
     def __repr__(self) -> str:
         id_repr = repr(self.primary_identifier)
@@ -608,12 +749,37 @@ class Edition(Base, EditionConstants):
             author = self.sort_author or self.author
         return author
 
+    @property
+    def volume_for_permanent_work_id(self) -> str | None:
+        """A stable name for the volume this issue belongs to.
+
+        An issue position only counts within a volume, so the volume has to go
+        into the permanent work ID alongside it. The naming rule itself lives
+        on :class:`PeriodicalVolume`, because ``BibliographicData`` has to
+        reach the same answer from its own copy of the fields.
+        """
+        volume = self.periodical_volume
+        if volume is None:
+            return None
+        return volume.name_for_permanent_work_id
+
     def calculate_permanent_work_id(self, debug: bool = False) -> None:
         title = self.title_for_permanent_work_id
-        medium: str | None = (
-            self.medium_for_permanent_work_id.get(self.medium) if self.medium else None
+        # For an issue of a periodical this says which issue it is, so that two
+        # issues of the same periodical don't share a permanent work ID.
+        grouping_category = self.grouping_category_for_permanent_work_id(
+            self.medium,
+            published=self.published,
+            # The column is double precision, but SQLAlchemy types the
+            # attribute as Decimal as well. A Decimal would spell "3.10" where
+            # the same position read back as a float spells "3.1", and the two
+            # would give the issue two different IDs, so settle on the float.
+            issue_position=(
+                float(self.issue_position) if self.issue_position is not None else None
+            ),
+            volume=self.volume_for_permanent_work_id,
         )
-        if not title or not medium:
+        if not title or not grouping_category:
             # If a book has no title or medium, it has no permanent work ID.
             if self.permanent_work_id != None:
                 self.permanent_work_id = None
@@ -627,7 +793,7 @@ class Edition(Base, EditionConstants):
 
         old_id = self.permanent_work_id
         new_permanent_work_id = self.calculate_permanent_work_id_for_title_and_author(
-            title, author, medium
+            title, author, grouping_category
         )
 
         if old_id != new_permanent_work_id:
@@ -640,7 +806,7 @@ class Edition(Base, EditionConstants):
             author,
             norm_title,
             norm_author,
-            medium,
+            grouping_category,
             new_permanent_work_id,
             old_id,
         )
@@ -651,13 +817,21 @@ class Edition(Base, EditionConstants):
 
     @classmethod
     def calculate_permanent_work_id_for_title_and_author(
-        cls, title: str, author: str | None, medium: str
+        cls, title: str, author: str | None, grouping_category: str
     ) -> str:
+        """Build a permanent work ID out of a title, an author and a grouping
+        category.
+
+        :param grouping_category: What kind of thing this is, as worked out by
+            :meth:`grouping_category_for_permanent_work_id`.
+        """
         w = WorkIDCalculator
         norm_title = w.normalize_title(title)
         norm_author = w.normalize_author(author)
 
-        result: str = WorkIDCalculator.permanent_id(norm_title, norm_author, medium)
+        result: str = WorkIDCalculator.permanent_id(
+            norm_title, norm_author, grouping_category
+        )
         return result
 
     UNKNOWN_AUTHOR = "[Unknown]"

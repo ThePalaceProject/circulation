@@ -31,6 +31,7 @@ from palace.manager.sqlalchemy.model.licensing import (
     LicensePoolStatus,
     LicensePoolType,
 )
+from palace.manager.sqlalchemy.model.periodical import Periodical
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation, Resource
 from palace.manager.sqlalchemy.model.work import (
     Work,
@@ -57,6 +58,26 @@ from tests.fixtures.search import (
 
 
 class TestWork:
+    def test_periodical(self, db: DatabaseTransactionFixture) -> None:
+        work = db.work(with_license_pool=True)
+        edition = work.presentation_edition
+
+        # A work that is not an issue of anything has no periodical.
+        assert work.periodical is None
+
+        # Once its presentation edition belongs to a periodical, the work
+        # reports that periodical.
+        periodical = Periodical(title="The Palace Review")
+        db.session.add(periodical)
+        edition.set_periodical(periodical)
+        db.session.flush()
+
+        assert work.periodical == periodical
+
+        # With no presentation edition there is nothing to report.
+        work.presentation_edition = None
+        assert work.periodical is None
+
     def test_all_identifier_ids(self, db: DatabaseTransactionFixture):
         work = db.work(with_license_pool=True)
         lp = work.license_pools[0]
@@ -388,6 +409,54 @@ class TestWork:
         work.assign_genres(work._direct_identifier_ids, default_audience=None)
 
         assert work.audience == Classifier.AUDIENCE_CHILDREN
+
+    def test_assign_genres_does_not_overwrite_fiction_with_null(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # Defensive invariant: when a recalculation pass reaches no fiction
+        # determination (e.g. every classification it gathered abstained), a
+        # previously-determined fiction status must be kept rather than
+        # overwritten with NULL. This matters more now that an unresolvable
+        # BISAC code abstains instead of voting nonfiction.
+        work = db.work(with_license_pool=True)
+        work.fiction = True
+        db.session.commit()
+
+        # Force the no-evidence + null-default path directly.
+        work.assign_genres(work._direct_identifier_ids, default_fiction=None)
+
+        assert work.fiction is True
+
+    @pytest.mark.parametrize(
+        "stored_fiction,expected_genres",
+        [
+            pytest.param(False, [], id="nonfiction-work-drops-the-fiction-genre"),
+            pytest.param(True, ["Horror"], id="fiction-work-keeps-the-fiction-genre"),
+        ],
+    )
+    def test_assign_genres_filters_genres_against_the_retained_fiction_status(
+        self,
+        db: DatabaseTransactionFixture,
+        stored_fiction: bool,
+        expected_genres: list[str],
+    ) -> None:
+        # A tag contributes a genre without voting on fiction status, so a work
+        # whose BISAC codes all abstain reaches the genre filter with no fiction
+        # determination at all -- and the filter is a no-op when fiction is
+        # None, keeping genres of either status. The retained status therefore
+        # has to be in hand *before* the filter runs; restoring it afterwards
+        # would leave the work stamped with a status its own genres contradict.
+        work = db.work(with_license_pool=True)
+        work.fiction = stored_fiction
+        work.license_pools[0].identifier.classify(
+            DataSource.lookup(db.session, DataSource.OCLC), Subject.TAG, "Horror"
+        )
+        db.session.commit()
+
+        work.assign_genres(work._direct_identifier_ids, default_fiction=None)
+
+        assert work.fiction is stored_fiction
+        assert sorted(genre.name for genre in work.genres) == expected_genres
 
     def test__choose_summary(self, db: DatabaseTransactionFixture):
         # Test the _choose_summary helper method, called by
@@ -1444,6 +1513,51 @@ class TestWork:
         [result] = Work.to_search_documents(db.session, [work.id])
         assert result["title"] is None
         assert result["target_age"]["lower"] is None
+
+    def test_to_search_documents_records_delivery_mechanisms(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        """Each pool records whether it has a delivery mechanism."""
+        work = db.work(with_license_pool=True)
+        # The second pool needs its own identifier, since delivery mechanisms are
+        # shared by every pool with the same data source and identifier.
+        work.license_pools.append(db.licensepool(db.edition()))
+        deliverable, undeliverable = work.license_pools
+
+        # A third pool, in another collection, shares the first pool's data source
+        # and identifier, so it shares its delivery mechanisms as well.
+        shared = db.licensepool(
+            deliverable.presentation_edition, collection=db.collection()
+        )
+        work.license_pools.append(shared)
+
+        for lpdm in undeliverable.delivery_mechanisms:
+            db.session.delete(lpdm)
+        db.session.flush()
+        expected = {deliverable.id: True, undeliverable.id: False, shared.id: True}
+        # Forget what is held in memory, so the pools are read back from the database.
+        db.session.expire_all()
+
+        [doc] = Work.to_search_documents(db.session, [work.id])
+        assert expected == {
+            pool["licensepool_id"]: pool["has_delivery_mechanism"]
+            for pool in doc["licensepools"]
+        }
+
+    def test_to_search_documents_reads_delivery_mechanisms_from_the_database(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        """The flag does not trust a stale list held by the session."""
+        work = db.work(with_license_pool=True)
+        [pool] = work.license_pools
+        # Read the delivery mechanisms, so the session is holding the list, then
+        # delete the rows behind it without flushing.
+        assert pool.delivery_mechanisms
+        for lpdm in pool.delivery_mechanisms:
+            db.session.delete(lpdm)
+
+        [doc] = Work.to_search_documents(db.session, [work.id])
+        assert doc["licensepools"][0]["has_delivery_mechanism"] is False
 
     def test_age_appropriate_for_patron(self, db: DatabaseTransactionFixture):
         work = db.work()

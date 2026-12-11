@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections import defaultdict
-from typing import Any, Literal, Self, overload
+from typing import Any, Final, Literal, Self, overload
 
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy import and_
@@ -17,10 +17,11 @@ from palace.manager.data_layer.contributor import ContributorData
 from palace.manager.data_layer.identifier import IdentifierData
 from palace.manager.data_layer.link import LinkData
 from palace.manager.data_layer.measurement import MeasurementData
+from palace.manager.data_layer.periodical import PeriodicalData
 from palace.manager.data_layer.policy.presentation import PresentationCalculationPolicy
 from palace.manager.data_layer.policy.replacement import ReplacementPolicy
 from palace.manager.data_layer.subject import SubjectData
-from palace.manager.sqlalchemy.constants import LinkRelations
+from palace.manager.sqlalchemy.constants import DataSourceConstants, LinkRelations
 from palace.manager.sqlalchemy.model.classification import Classification
 from palace.manager.sqlalchemy.model.collection import Collection
 from palace.manager.sqlalchemy.model.contributor import Contributor
@@ -28,10 +29,12 @@ from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.identifier import Identifier
 from palace.manager.sqlalchemy.model.licensing import LicensePool, RightsStatus
+from palace.manager.sqlalchemy.model.periodical import Periodical, PeriodicalVolume
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Resource
 from palace.manager.sqlalchemy.util import get_one, get_one_or_create
 from palace.manager.util.languages import LanguageCodes
 from palace.manager.util.median import median
+from palace.manager.util.permanent_work_id import BOOK_GROUPING_CATEGORY
 
 _BASIC_EDITION_FIELDS: list[str] = [
     "title",
@@ -46,7 +49,33 @@ _BASIC_EDITION_FIELDS: list[str] = [
     "imprint",
     "issued",
     "published",
+    # An issue of a magazine keeps its periodical, its volume and its place in
+    # that volume when editions are merged into a combined presentation
+    # edition. Without these, a work built from more than one source edition
+    # would lose the link and `Work.periodical` would come back None.
+    "periodical_id",
+    "periodical_volume_id",
+    "issue_position",
 ]
+
+# The three above describe one membership: this issue, of that volume, of that
+# magazine. They are read off an edition together and written together, never
+# one at a time -- see `_merge_periodical_fields`.
+_PERIODICAL_LINK_FIELDS: Final[tuple[str, ...]] = (
+    "periodical_id",
+    "periodical_volume_id",
+    "issue_position",
+)
+
+_PERIODICAL_FIELDS: Final[frozenset[str]] = frozenset(_PERIODICAL_LINK_FIELDS) | {
+    "periodical"
+}
+"""Every field that only means anything for an issue of a periodical.
+
+The resolved link above, plus the unresolved `periodical` an importer reads it
+from. The fingerprint leaves out whichever of them are unset, so a field added
+to the link is covered here rather than having to be listed twice.
+"""
 
 _REL_REQUIRES_NEW_PRESENTATION_EDITION: list[str] = [
     LinkRelations.IMAGE,
@@ -65,6 +94,29 @@ class BibliographicData(BaseMutableData):
     medium: str | None = None
     series: str | None = None
     series_position: int | None = None
+    periodical: PeriodicalData | None = None
+    """The serial this is an issue of, as the source described it.
+
+    This is the unresolved side of the periodical fields: what a feed said,
+    before anything has been looked up or created. An importer reads it and
+    fills in the three fields below. The fields below are the resolved side,
+    database ids that are copied from edition to edition when source editions
+    are merged into a presentation edition, and nothing fills them in from a
+    feed.
+    """
+
+    periodical_id: int | None = None
+    periodical_volume_id: int | None = None
+    issue_position: int | float | None = None
+    """Where this issue sorts within its volume, once resolved.
+
+    This allows a decimal for the same reason
+    :attr:`~palace.manager.data_layer.periodical.PeriodicalData.issue_position`
+    does, and because this is the field an importer assigns to: the basic
+    edition fields are copied onto the edition from here, and assignment is
+    validated, so a narrower type here would reject a decimal position rather
+    than store it.
+    """
     publisher: str | None = None
     imprint: str | None = None
     issued: datetime.date | None = None
@@ -102,9 +154,36 @@ class BibliographicData(BaseMutableData):
         return self
 
     def fields_excluded_from_hash(self) -> set[str]:
-        # CirculationData is considered separate from bibliographic data, so
-        # we want to exclude it from the hash calculation.
-        return super().fields_excluded_from_hash().union({"circulation"})
+        """Exclude the nested circulation data from the bibliographic fingerprint.
+
+        ``CirculationData`` is considered separate from bibliographic data and keeps
+        its own fingerprint, which already covers the delivery formats -- see
+        :meth:`~palace.manager.data_layer.circulation.CirculationData.fields_excluded_from_hash`.
+        An importer that carries one ``CirculationData`` per title therefore detects a
+        format change through that object, and nothing needs folding in here.
+
+        The exclusion also has to stay for a mechanical reason: ``CirculationData``
+        inherits ``created_at``, which defaults to the current time, and the set
+        returned here is applied by ``model_dump(exclude=...)`` to top-level names
+        only. Including ``circulation`` would pull a nested, always-changing timestamp
+        into the fingerprint and re-import every book on every run.
+
+        The periodical fields are left out as well, but only while they are
+        unset, which is why this is worked out per object rather than being a
+        fixed set. A book that is not an issue of anything hashes exactly as it
+        did before those fields existed, so adding them does not change the
+        fingerprint of every title already stored and does not send every title
+        through a needless re-apply the next time an import touches it. An
+        issue of a magazine does carry them, so a change to one is still a
+        change worth re-importing.
+
+        This is a trade: a little work on every hash, against having to
+        invalidate every stored fingerprint whenever these fields change.
+        """
+        excluded = super().fields_excluded_from_hash().union({"circulation"})
+        return excluded | {
+            field for field in _PERIODICAL_FIELDS if getattr(self, field) is None
+        }
 
     @classmethod
     def from_edition(cls, edition: Edition) -> BibliographicData:
@@ -151,6 +230,29 @@ class BibliographicData(BaseMutableData):
             **kwargs,
         )
 
+    def _merge_periodical_fields(self, bibliographic: BibliographicData) -> None:
+        """Take the other object's periodical link, all of it or none of it.
+
+        The three fields describe one membership, so choosing between them one
+        at a time can pair one magazine with another magazine's volume: a
+        source naming only the magazine would overwrite `periodical_id` and
+        leave the volume from a source that named a different one. Nothing
+        downstream catches that -- the edition's check constraint only refuses
+        a volume with no periodical at all, not a volume of the wrong
+        periodical.
+
+        A source that does not name a periodical contributes none of the
+        three, even if it set one of the other two on its own. An issue
+        position without a magazine to read it against says nothing.
+
+        :param bibliographic: The object whose link is being merged in.
+        """
+        if bibliographic.periodical_id is None:
+            return
+        self.periodical_id = bibliographic.periodical_id
+        self.periodical_volume_id = bibliographic.periodical_volume_id
+        self.issue_position = bibliographic.issue_position
+
     @property
     def primary_author(self) -> ContributorData | None:
         primary_author = None
@@ -175,9 +277,13 @@ class BibliographicData(BaseMutableData):
 
         fields = _BASIC_EDITION_FIELDS
         for field in fields:
+            if field in _PERIODICAL_LINK_FIELDS:
+                continue
             new_value = getattr(bibliographic, field)
             if new_value is not None and new_value != "":
                 setattr(self, field, new_value)
+
+        self._merge_periodical_fields(bibliographic)
 
         new_value = getattr(bibliographic, "contributors")
         if new_value and isinstance(new_value, list):
@@ -187,7 +293,14 @@ class BibliographicData(BaseMutableData):
                 setattr(self, "contributors", new_value)
 
     def calculate_permanent_work_id(self, _db: Session) -> str | None:
-        """Try to calculate a permanent work ID from this BibliographicData."""
+        """Try to calculate a permanent work ID from this BibliographicData.
+
+        This has to match what :meth:`Edition.calculate_permanent_work_id`
+        works out for the same item, so it asks the same question about the
+        medium and hands over the same fields. An issue of a periodical gets a
+        grouping category of its own, so that issues of one periodical don't
+        all share a permanent work ID.
+        """
         primary_author = self.primary_author
 
         if not primary_author:
@@ -196,9 +309,28 @@ class BibliographicData(BaseMutableData):
         if not self.title:
             return None
 
+        # An issue with no publication date is told apart by its position
+        # within its volume, so both have to go across, the same ones the
+        # Edition hands over. When the medium is missing we treat the item as
+        # a book, which is what we did before we looked at the medium at all.
+        volume = (
+            _db.get(PeriodicalVolume, self.periodical_volume_id)
+            if self.periodical_volume_id is not None
+            else None
+        )
+        grouping_category = (
+            Edition.grouping_category_for_permanent_work_id(
+                self.medium,
+                published=self.published,
+                issue_position=self.issue_position,
+                volume=volume.name_for_permanent_work_id if volume else None,
+            )
+            or BOOK_GROUPING_CATEGORY
+        )
+
         sort_author = primary_author.sort_name
         pwid = Edition.calculate_permanent_work_id_for_title_and_author(
-            self.title, sort_author, "book"
+            self.title, sort_author, grouping_category
         )
         self.permanent_work_id = pwid
         return pwid
@@ -364,15 +496,18 @@ class BibliographicData(BaseMutableData):
                     f"match edition's primary identifier ({edition.primary_identifier!r})"
                 )
 
-    def _update_basic_fields(self, edition: Edition) -> bool:
+    def _update_basic_fields(self, db: Session, edition: Edition) -> bool:
         """Update basic edition fields from bibliographic data.
 
+        :param db: Database session, passed on to the periodical write.
         :param edition: Edition to update.
         :return: True if any fields were changed.
         """
         fields_changed = False
         fields = _BASIC_EDITION_FIELDS + ["permanent_work_id"]
         for field in fields:
+            if field in _PERIODICAL_LINK_FIELDS:
+                continue
             old_edition_value = getattr(edition, field)
             new_bibliographic_value = getattr(self, field)
             if (
@@ -384,7 +519,80 @@ class BibliographicData(BaseMutableData):
                     new_bibliographic_value = None
                 setattr(edition, field, new_bibliographic_value)
                 fields_changed = True
+
+        if self._write_periodical_fields(db, edition):
+            fields_changed = True
         return fields_changed
+
+    @property
+    def _is_combined_presentation_edition(self) -> bool:
+        """Is this the merged view of every edition behind one identifier?
+
+        `LicensePool.set_presentation_edition` is the only place that builds a
+        `BibliographicData` under this data source, and it does so by merging
+        in every source edition. That makes this object complete rather than
+        partial: a field it does not set is a field no source supplies, not a
+        field some other import will fill in later.
+        """
+        return self.data_source_name == DataSourceConstants.PRESENTATION_EDITION
+
+    def _write_periodical_fields(self, db: Session, edition: Edition) -> bool:
+        """Put the periodical link onto the edition as a unit.
+
+        Same rule as `_merge_periodical_fields`, on the way out to an Edition:
+        all three fields or none, so the edition cannot be left holding one
+        magazine and another magazine's volume.
+
+        Naming no periodical means two different things depending on who is
+        asking. An ordinary import describes part of a title, so it leaves the
+        existing link alone -- a feed that says nothing about magazines is not
+        saying the issue left its magazine. The combined presentation edition
+        has already merged every source, so there it does mean exactly that,
+        and the link is cleared. Without that, an issue that loses its
+        magazine upstream would keep reporting the old one through
+        `Work.periodical` for as long as the combined edition is reused.
+
+        :param db: Database session, used to look the link's rows up.
+        :param edition: Edition to update.
+        :return: True if the edition's link changed.
+        """
+        new: tuple[int | None, int | None, int | float | None]
+        if self.periodical_id is None:
+            if not self._is_combined_presentation_edition:
+                return False
+            # No source edition supplies a periodical, so the whole link goes.
+            # Spelled out rather than copied from self, so that a volume or an
+            # issue position left behind on this object cannot be written
+            # without the periodical that gives it meaning.
+            new = (None, None, None)
+        else:
+            new = (self.periodical_id, self.periodical_volume_id, self.issue_position)
+        old = (
+            edition.periodical_id,
+            edition.periodical_volume_id,
+            edition.issue_position,
+        )
+        if new == old:
+            return False
+
+        # Written through `set_periodical` rather than onto the three foreign
+        # key columns, so that `edition.periodical` is right straight away.
+        # Assigning the columns alone leaves a relationship that has already
+        # been loaded pointing at the old magazine until the session is
+        # expired, and `Work.periodical` reads it through that relationship --
+        # which is the stale answer this method exists to prevent.
+        #
+        # `set_periodical` also refuses a volume belonging to a different
+        # periodical. That pair cannot be built here, since the three values
+        # are merged as a unit from a single source, so the check is there to
+        # catch an extractor that has gone wrong rather than to be relied on.
+        periodical_id, volume_id, issue_position = new
+        edition.set_periodical(
+            db.get(Periodical, periodical_id) if periodical_id is not None else None,
+            (db.get(PeriodicalVolume, volume_id) if volume_id is not None else None),
+            issue_position,
+        )
+        return True
 
     def _handle_identifier_equivalencies(
         self,
@@ -714,7 +922,7 @@ class BibliographicData(BaseMutableData):
         changed = False
 
         # Update basic edition fields
-        if self._update_basic_fields(edition):
+        if self._update_basic_fields(db, edition):
             changed = True
 
         # Update contributions

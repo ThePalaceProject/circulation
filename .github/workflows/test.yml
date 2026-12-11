@@ -30,9 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # See comment here: https://github.com/actions/runner-images/issues/1187#issuecomment-686735760
       - name: Disable network offload
-        run: sudo ethtool -K eth0 tx off rx off
+        uses: ./.github/actions/disable-network-offload
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -40,7 +39,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.1.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -90,9 +89,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # See comment here: https://github.com/actions/runner-images/issues/1187#issuecomment-686735760
       - name: Disable network offload
-        run: sudo ethtool -K eth0 tx off rx off
+        uses: ./.github/actions/disable-network-offload
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -100,7 +98,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.1.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock

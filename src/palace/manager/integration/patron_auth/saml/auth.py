@@ -4,18 +4,20 @@ import logging
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+import xmlsec
 from flask import request
 from flask_babel import lazy_gettext as _
-from lxml.etree import tostring
+from lxml.etree import XMLSyntaxError, tostring
 from onelogin.saml2.auth import OneLogin_Saml2_Auth
 from onelogin.saml2.authn_request import OneLogin_Saml2_Authn_Request
-from onelogin.saml2.errors import OneLogin_Saml2_Error
+from onelogin.saml2.errors import OneLogin_Saml2_Error, OneLogin_Saml2_ValidationError
 from onelogin.saml2.utils import OneLogin_Saml2_Utils
 from onelogin.saml2.xmlparser import fromstring
 
 from palace.manager.integration.patron_auth.saml.configuration.model import (
     SAMLConfigurationError,
     SAMLOneLoginConfiguration,
+    SAMLUnknownIdentityProviderError,
 )
 from palace.manager.integration.patron_auth.saml.configuration.service_provider import (
     SamlServiceProviderConfiguration,
@@ -41,6 +43,16 @@ SAML_GENERIC_ERROR = pd(
     status_code=500,
     title=_("SAML error."),
     detail=_("SAML error."),
+)
+
+SAML_UNKNOWN_IDENTITY_PROVIDER = pd(
+    "http://palaceproject.io/terms/problem/auth/unrecoverable/saml/unknown-identity-provider",
+    status_code=400,
+    title=_("Unknown SAML identity provider."),
+    detail=_(
+        "This sign-in option is no longer available. Removing and re-adding this "
+        "library may resolve the issue."
+    ),
 )
 
 SAML_INCORRECT_RESPONSE = pd(
@@ -319,12 +331,24 @@ class SAMLAuthenticationManager:
             )
 
             return redirect_url
-        except OneLogin_Saml2_Error as exception:
+        except SAMLUnknownIdentityProviderError:
+            # The client asked for an identity provider that our configuration does
+            # not have. Either side may be out of date or wrong, and we cannot tell
+            # which from here. Give the patron a fixed message they can act on, and
+            # log the entity ID so we can find the mismatch.
+            self._logger.warning(
+                "Unable to start authentication: there is no identity provider "
+                f"with entityID = {idp_entity_id}"
+            )
+            return SAML_UNKNOWN_IDENTITY_PROVIDER
+        except OneLogin_Saml2_Error:
+            # The exception text describes our configuration, so it goes only to
+            # the log. The patron gets the fixed detail.
             self._logger.exception(
                 "Unexpected exception occurred while initiating authentication workflow"
             )
 
-            return SAML_GENERIC_ERROR.detailed(str(exception))
+            return SAML_GENERIC_ERROR
 
     def finish_authentication(self, db, idp_entity_id):
         """Finish the SAML authentication workflow by validating AuthnResponse and extracting a SAML assertion from it.
@@ -377,7 +401,29 @@ class SAMLAuthenticationManager:
                 idp_entity_id, asserted_acs_url, received_acs_url
             )
 
-        auth.process_response()
+        # OneLogin parses and decrypts the response before validating it, and
+        # raises instead of recording an error when the response is not base64
+        # or XML (ValueError, XMLSyntaxError), or has an encrypted assertion it
+        # cannot decrypt. KeyError comes from its reads of required attributes in
+        # such assertions. It also raises OneLogin_Saml2_ValidationError while
+        # reading the NameID and attributes of a response it has accepted.
+        try:
+            auth.process_response()
+        except (
+            OneLogin_Saml2_Error,
+            OneLogin_Saml2_ValidationError,
+            xmlsec.Error,
+            KeyError,
+            ValueError,
+            XMLSyntaxError,
+        ) as e:
+            self._logger.error(
+                f"Unable to process a SAML response from IdP '{idp_entity_id}': {e!r}",
+                exc_info=True,
+            )
+            return SAML_INCORRECT_RESPONSE.detailed(
+                "The SAML response could not be processed"
+            )
 
         if self._logger.isEnabledFor(logging.DEBUG):
             self._logger.debug(f"SAML response: {auth.get_last_response_xml()}")

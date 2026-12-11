@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import cache
@@ -29,7 +29,7 @@ from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.orm import Mapped, contains_eager, joinedload, relationship
 from sqlalchemy.orm.base import NO_VALUE
 from sqlalchemy.orm.session import Session
-from sqlalchemy.sql.expression import and_, case, literal_column, select
+from sqlalchemy.sql.expression import and_, case, exists, literal_column, select
 from sqlalchemy.sql.functions import func
 
 from palace.util.datetime_helpers import utc_now
@@ -61,7 +61,10 @@ from palace.manager.sqlalchemy.model.identifier import (
     Identifier,
     RecursiveEquivalencyCache,
 )
-from palace.manager.sqlalchemy.model.licensing import LicensePool
+from palace.manager.sqlalchemy.model.licensing import (
+    LicensePool,
+    LicensePoolDeliveryMechanism,
+)
 from palace.manager.sqlalchemy.model.measurement import Measurement
 from palace.manager.sqlalchemy.util import (
     flush,
@@ -76,6 +79,7 @@ if TYPE_CHECKING:
     from palace.manager.search.external_search import ExternalSearchIndex
     from palace.manager.sqlalchemy.model.customlist import CustomList, CustomListEntry
     from palace.manager.sqlalchemy.model.library import Library
+    from palace.manager.sqlalchemy.model.periodical import Periodical
     from palace.manager.sqlalchemy.model.resource import Resource
 
 
@@ -269,6 +273,16 @@ class Work(Base, LoggerMixin):
         if not self.presentation_edition:
             return None
         return self.presentation_edition.subtitle
+
+    @property
+    def periodical(self) -> Periodical | None:
+        """The magazine, journal or newspaper this work is an issue of.
+
+        None for anything that is not a serial.
+        """
+        if not self.presentation_edition:
+            return None
+        return self.presentation_edition.periodical
 
     @property
     def series(self):
@@ -1368,6 +1382,16 @@ class Work(Base, LoggerMixin):
         if new_quality != self.quality:
             self.quality = new_quality
 
+    @staticmethod
+    def _keep_known_value[T](old_value: T | None, new_value: T | None) -> T | None:
+        """Prefer `new_value`, but never replace a known value with None.
+
+        Handed to the classifier as its default, this leaves an existing
+        determination alone when a recalculation gathers no usable
+        classifications, rather than erasing it.
+        """
+        return old_value if new_value is None else new_value
+
     def assign_genres(
         self,
         identifier_ids,
@@ -1392,8 +1416,16 @@ class Work(Base, LoggerMixin):
         for classification in classifications:
             classifier.add(classification)
 
+        # Hand the retained values to the classifier as its defaults rather
+        # than restoring them after it has run. classify() derives the genres
+        # from the fiction status and the target age from the audience, so a
+        # value restored afterwards arrives too late to be consulted: the genre
+        # filter would already have run with None -- which disables it, keeping
+        # genres of either fiction status -- and we would then stamp the
+        # retained status back onto a work whose own genres now contradict it.
         (genre_weights, new_fiction, new_audience, target_age) = classifier.classify(
-            default_fiction=default_fiction, default_audience=default_audience
+            default_fiction=self._keep_known_value(old_fiction, default_fiction),
+            default_audience=self._keep_known_value(old_audience, default_audience),
         )
 
         new_target_age = tuple_to_numericrange(target_age)
@@ -1402,12 +1434,7 @@ class Work(Base, LoggerMixin):
 
         if new_fiction != old_fiction:
             self.fiction = new_fiction
-        # Never let a recalculation erase a known audience. If the classifier
-        # came back with no audience (e.g. it gathered no usable
-        # classifications on this pass), keep whatever we already had rather
-        # than writing NULL over a previously-determined audience.
-        if new_audience is None and old_audience is not None:
-            new_audience = old_audience
+
         if new_audience != old_audience:
             self.audience = new_audience
 
@@ -1514,6 +1541,31 @@ class Work(Base, LoggerMixin):
 
         rows: list[Work] = qu.all()
 
+        # Which of these works' license pools have a delivery mechanism.
+        #
+        # Asked as its own query rather than by reading each pool's
+        # delivery_mechanisms. That relationship matches on data source and
+        # identifier alone, so its rows are shared by every pool with the same
+        # pair and a single pool can have tens of thousands of them. Loading them
+        # to ask whether there is at least one has run a batch out of memory.
+        deliverable_pool_ids = {
+            pool_id
+            for (pool_id,) in session.execute(
+                select(LicensePool.id)
+                .where(LicensePool.work_id.in_(work_ids))
+                .where(
+                    exists().where(
+                        and_(
+                            LicensePoolDeliveryMechanism.data_source_id
+                            == LicensePool.data_source_id,
+                            LicensePoolDeliveryMechanism.identifier_id
+                            == LicensePool.identifier_id,
+                        )
+                    )
+                )
+            )
+        }
+
         ## IDENTIFIERS START
         ## Identifiers is a house of cards, it comes crashing down if anything is changed here
         ## We need a WITH statement selecting the procedural function on works_alias
@@ -1615,7 +1667,9 @@ class Work(Base, LoggerMixin):
             )
 
             try:
-                search_doc = cls.search_doc_as_dict(cast(Self, item))
+                search_doc = cls.search_doc_as_dict(
+                    cast(Self, item), deliverable_pool_ids
+                )
                 results.append(search_doc)
             except:
                 cls.logger().exception(f"Could not create search document for {item}")
@@ -1623,7 +1677,9 @@ class Work(Base, LoggerMixin):
         return results
 
     @classmethod
-    def search_doc_as_dict(cls, doc: Self) -> dict[str, Any]:
+    def search_doc_as_dict(
+        cls, doc: Self, deliverable_pool_ids: Container[int]
+    ) -> dict[str, Any]:
         columns = {
             "work": [
                 "fiction",
@@ -1759,6 +1815,10 @@ class Work(Base, LoggerMixin):
                     license_pool.metered_or_equivalent_type
                     or license_pool.unlimited_non_open_access_type
                 )
+                # A pool with no delivery mechanism cannot be handed to a patron.
+                # Filter.universal_nested_filters leaves those pools out of search
+                # results, so the feed is not asked to render them.
+                lc["has_delivery_mechanism"] = license_pool.id in deliverable_pool_ids
                 if doc.presentation_edition:
                     lc["medium"] = doc.presentation_edition.medium
                 lc["licensepool_id"] = license_pool.id

@@ -1,11 +1,15 @@
+import datetime
 import random
 import string
 from datetime import timedelta
 
 import pytest
 from freezegun import freeze_time
+from frozendict import frozendict
+from sqlalchemy.exc import IntegrityError
 
 from palace.util.datetime_helpers import utc_now
+from palace.util.exceptions import PalaceValueError
 from palace.util.log import LogLevel
 
 from palace.manager.data_layer.policy.presentation import (
@@ -16,13 +20,143 @@ from palace.manager.sqlalchemy.model.contributor import Contributor
 from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.identifier import Identifier
-from palace.manager.sqlalchemy.model.licensing import DeliveryMechanism
+from palace.manager.sqlalchemy.model.licensing import DeliveryMechanism, LicensePool
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Representation
 from palace.manager.sqlalchemy.util import get_one_or_create
 from tests.fixtures.database import DatabaseTransactionFixture
 
 
 class TestEdition:
+    def test_periodical_columns_are_empty_for_a_book(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # A book is not an issue of anything, so the three periodical
+        # columns stay empty.
+        edition = db.edition(series="The Lord of the Rings")
+        edition.series_position = 2
+        db.session.flush()
+
+        assert edition.periodical is None
+        assert edition.periodical_id is None
+        assert edition.periodical_volume is None
+        assert edition.periodical_volume_id is None
+        assert edition.issue_position is None
+
+        # `series` and `series_position` keep working exactly as before.
+        assert edition.series == "The Lord of the Rings"
+        assert edition.series_position == 2
+
+    def test_periodical_columns_do_not_touch_series(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # Putting an edition in a periodical leaves `series` and
+        # `series_position` alone. The two ideas are kept apart.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        edition = db.edition(title="March 2026")
+        db.session.add_all([periodical, volume])
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+
+        assert edition.periodical == periodical
+        assert edition.periodical_volume == volume
+        assert edition.issue_position == 3
+        assert edition.series is None
+        assert edition.series_position is None
+
+    def test_set_periodical(self, db: DatabaseTransactionFixture) -> None:
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        edition = db.edition(title="March 2026")
+        db.session.add_all([periodical, volume])
+
+        # A periodical on its own is allowed: we may not know the volume.
+        edition.set_periodical(periodical)
+        db.session.flush()
+        assert edition.periodical == periodical
+        assert edition.periodical_volume is None
+        assert edition.issue_position is None
+
+        edition.set_periodical(periodical, volume, issue_position=3)
+        db.session.flush()
+        assert edition.periodical == periodical
+        assert edition.periodical_volume == volume
+        assert edition.issue_position == 3
+
+        # Passing None clears all three together.
+        edition.set_periodical(None)
+        db.session.flush()
+        assert edition.periodical is None
+        assert edition.periodical_volume is None
+        assert edition.issue_position is None
+
+    def test_an_issue_position_can_be_a_fraction(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # An issue that sits between two numbered issues keeps its fraction,
+        # so it still sorts between them. A whole-number column would round
+        # it to 14 and put it on top of issue 14.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        edition = db.edition(title="Issue 14.1")
+        db.session.add_all([periodical, volume])
+
+        edition.set_periodical(periodical, volume, issue_position=14.1)
+        db.session.flush()
+
+        # Read it back out of the database rather than off the object we
+        # just set, so this is the stored value and not the one in memory.
+        db.session.expire(edition)
+        assert edition.issue_position == 14.1
+
+    def test_set_periodical_rejects_a_volume_from_another_periodical(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        periodical = Periodical(title="The Palace Review")
+        other = Periodical(title="The Palace Quarterly")
+        other_volume = PeriodicalVolume(periodical=other, label="Volume 1", position=1)
+        edition = db.edition(title="March 2026")
+        db.session.add_all([periodical, other, other_volume])
+
+        with pytest.raises(PalaceValueError) as excinfo:
+            edition.set_periodical(periodical, other_volume)
+        assert "belongs to a different periodical" in str(excinfo.value)
+
+        # Nothing was written.
+        assert edition.periodical is None
+        assert edition.periodical_volume is None
+
+    def test_set_periodical_rejects_a_volume_with_no_periodical(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        edition = db.edition(title="March 2026")
+        db.session.add_all([periodical, volume])
+
+        with pytest.raises(PalaceValueError) as excinfo:
+            edition.set_periodical(None, volume)
+        assert "without also giving it a periodical" in str(excinfo.value)
+
+    def test_a_volume_without_a_periodical_is_refused_by_the_database(
+        self, db: DatabaseTransactionFixture
+    ) -> None:
+        # The same rule the helper enforces is enforced by the database, for
+        # anything that sets the columns directly.
+        periodical = Periodical(title="The Palace Review")
+        volume = PeriodicalVolume(periodical=periodical, label="Volume 1", position=1)
+        edition = db.edition(title="March 2026")
+        db.session.add_all([periodical, volume])
+        db.session.flush()
+
+        edition.periodical_volume = volume
+        with pytest.raises(IntegrityError):
+            db.session.flush()
+
     def test_audio_mpeg_is_audiobook(self):
         assert Edition.AUDIO_MEDIUM == Edition.medium_from_media_type("audio/mpeg")
 
@@ -638,6 +772,191 @@ class TestEdition:
         edition.medium = None
         edition.calculate_permanent_work_id()
         assert None == edition.permanent_work_id
+
+    # The permanent work IDs below were calculated before periodicals got a
+    # grouping category of their own. They are pinned here so that a change to
+    # the way we group things can't quietly change the permanent work ID of
+    # everything that isn't a periodical.
+    PINNED_PERMANENT_WORK_IDS = frozendict(
+        {
+            Edition.BOOK_MEDIUM: "4823fe05-ec45-73d9-d234-c66756b666d1",
+            Edition.AUDIO_MEDIUM: "4823fe05-ec45-73d9-d234-c66756b666d1",
+            Edition.MUSIC_MEDIUM: "7fe17ac2-22f7-e210-9f13-a83b044a5330",
+            Edition.VIDEO_MEDIUM: "47e474b4-670a-1621-de81-c0b6a60e452a",
+            Edition.IMAGE_MEDIUM: "dfafea0e-dd29-e3de-90e3-951723d29aff",
+            Edition.COURSEWARE_MEDIUM: "ec94bf94-6785-93e2-035c-f324f4f172c2",
+        }
+    )
+
+    def test_permanent_work_id_unchanged_for_everything_but_periodicals(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Nothing that isn't a periodical changes its permanent work ID.
+        for medium, expected in self.PINNED_PERMANENT_WORK_IDS.items():
+            edition = db.edition(title="Fahrenheit 451", authors="Bradbury, Ray")
+            edition.medium = medium
+            edition.calculate_permanent_work_id()
+            assert edition.permanent_work_id == expected
+
+    def test_publication_date_does_not_affect_a_book(
+        self, db: DatabaseTransactionFixture
+    ):
+        # The publication date and the issue position only count for
+        # periodicals. A book ignores both.
+        edition = db.edition(title="Fahrenheit 451", authors="Bradbury, Ray")
+        edition.calculate_permanent_work_id()
+        before = edition.permanent_work_id
+
+        edition.published = datetime.date(2024, 3, 1)
+        edition.issue_position = 3
+        edition.calculate_permanent_work_id()
+        assert edition.permanent_work_id == before
+        assert before == self.PINNED_PERMANENT_WORK_IDS[Edition.BOOK_MEDIUM]
+
+    def _issue(
+        self,
+        db: DatabaseTransactionFixture,
+        published: datetime.date | None = None,
+        issue_position: int | None = None,
+        data_source_name: str = DataSource.GUTENBERG,
+        identifier_type: str = Identifier.GUTENBERG_ID,
+        with_open_access_download: bool = False,
+        volume: PeriodicalVolume | None = None,
+    ) -> tuple[Edition, LicensePool | None]:
+        """Make one issue of The Palace Review.
+
+        Every issue carries the same title and the same author, which is what
+        made them all collapse into one Work.
+        """
+        made = db.edition(
+            title="The Palace Review",
+            authors="Palace, Editors",
+            data_source_name=data_source_name,
+            identifier_type=identifier_type,
+            with_open_access_download=with_open_access_download,
+        )
+        edition, pool = made if with_open_access_download else (made, None)
+        edition.medium = Edition.PERIODICAL_MEDIUM
+        edition.published = published
+        edition.issue_position = issue_position
+        edition.periodical_volume = volume
+        # The database will not take a volume without the periodical it
+        # belongs to, so take the periodical from the volume.
+        edition.periodical = volume.periodical if volume is not None else None
+        edition.calculate_permanent_work_id()
+        return edition, pool
+
+    def test_twelve_issues_get_twelve_permanent_work_ids(
+        self, db: DatabaseTransactionFixture
+    ):
+        # A year of a monthly periodical: same title, same author, twelve
+        # issues.
+        editions = [
+            self._issue(db, published=datetime.date(2024, month, 1))[0]
+            for month in range(1, 13)
+        ]
+        permanent_work_ids = {edition.permanent_work_id for edition in editions}
+        assert len(permanent_work_ids) == 12
+        assert None not in permanent_work_ids
+
+    def test_twelve_issues_get_twelve_works(self, db: DatabaseTransactionFixture):
+        # Open access pools are grouped into Works by permanent work ID, so
+        # this is where the issues used to collapse into one Work.
+        works = set()
+        for month in range(1, 13):
+            edition, pool = self._issue(
+                db,
+                published=datetime.date(2024, month, 1),
+                with_open_access_download=True,
+            )
+            assert pool is not None
+            work, _ = pool.calculate_work()
+            works.add(work)
+
+        assert len(works) == 12
+
+    def test_the_same_issue_from_two_sources_is_one_work(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Two sources, one issue. These should still come together.
+        published = datetime.date(2024, 3, 1)
+        first, first_pool = self._issue(
+            db,
+            published=published,
+            data_source_name=DataSource.GUTENBERG,
+            identifier_type=Identifier.GUTENBERG_ID,
+            with_open_access_download=True,
+        )
+        second, second_pool = self._issue(
+            db,
+            published=published,
+            data_source_name=DataSource.STANDARD_EBOOKS,
+            identifier_type=Identifier.URI,
+            with_open_access_download=True,
+        )
+
+        assert first.permanent_work_id == second.permanent_work_id
+        assert first_pool is not None and second_pool is not None
+        first_work, _ = first_pool.calculate_work()
+        second_work, _ = second_pool.calculate_work()
+        assert first_work == second_work
+
+    def test_issue_position_tells_issues_apart_without_a_date(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Not every source gives us a publication date. The position of the
+        # issue within its volume will do instead.
+        first, _ = self._issue(db, issue_position=1)
+        second, _ = self._issue(db, issue_position=2)
+        assert first.permanent_work_id != second.permanent_work_id
+
+    def test_an_issue_with_no_date_and_no_position(
+        self, db: DatabaseTransactionFixture
+    ):
+        # With nothing to tell them apart, two issues still share a permanent
+        # work ID. We have no way to do better, and guessing would split
+        # issues that are really the same.
+        first, _ = self._issue(db)
+        second, _ = self._issue(db)
+        assert first.permanent_work_id == second.permanent_work_id
+
+        # It is still not the ID it would have had as a book, because a
+        # periodical is no longer grouped with books.
+        assert first.permanent_work_id != "1229788b-6b12-bb9c-99bf-b255379303e3"
+
+    def test_the_same_issue_position_in_two_volumes(
+        self, db: DatabaseTransactionFixture
+    ):
+        # An issue position only counts within a volume. Issue 3 of volume 1
+        # and issue 3 of volume 2 are different issues, and neither has a
+        # publication date to say so.
+        periodical = Periodical(title="The Palace Review")
+        first_volume = PeriodicalVolume(
+            periodical=periodical, label="Volume 1", position=1
+        )
+        second_volume = PeriodicalVolume(
+            periodical=periodical, label="Volume 2", position=2
+        )
+
+        first, _ = self._issue(db, issue_position=3, volume=first_volume)
+        second, _ = self._issue(db, issue_position=3, volume=second_volume)
+        assert first.permanent_work_id != second.permanent_work_id
+
+        # The same issue of the same volume still comes out the same.
+        again, _ = self._issue(db, issue_position=3, volume=first_volume)
+        assert again.permanent_work_id == first.permanent_work_id
+
+    def test_a_volume_with_no_position_falls_back_to_its_label(
+        self, db: DatabaseTransactionFixture
+    ):
+        # Not every source numbers its volumes. The label will do.
+        periodical = Periodical(title="The Palace Review")
+        spring = PeriodicalVolume(periodical=periodical, label="Spring 2024")
+        summer = PeriodicalVolume(periodical=periodical, label="Summer 2024")
+
+        first, _ = self._issue(db, issue_position=1, volume=spring)
+        second, _ = self._issue(db, issue_position=1, volume=summer)
+        assert first.permanent_work_id != second.permanent_work_id
 
     def test_choose_cover_can_choose_full_image_and_thumbnail_separately(
         self, db: DatabaseTransactionFixture

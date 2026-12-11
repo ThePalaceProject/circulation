@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import uuid
+from collections import defaultdict
 from io import BytesIO
 from typing import Any, cast
 
@@ -12,7 +13,10 @@ from flask_babel import lazy_gettext as _
 from PIL import Image, UnidentifiedImageError
 from PIL.Image import DecompressionBombError, Resampling
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import select
 from werkzeug.datastructures import FileStorage
+
+from palace.util.log import LoggerMixin
 
 from palace.manager.api.admin.announcement_list_validator import (
     AnnouncementListValidator,
@@ -43,6 +47,13 @@ from palace.manager.util.problem_detail import ProblemDetail, ProblemDetailExcep
 
 
 class LibraryImportInfo(BaseModel):
+    """The subset of a library's configuration that can be set when importing.
+
+    Fields that default to ``None`` are optional: when one is omitted, the
+    library is created with whatever :class:`LibrarySettings` uses as its
+    default for that setting.
+    """
+
     name: str
     short_name: str
     website_url: str
@@ -51,9 +62,20 @@ class LibraryImportInfo(BaseModel):
     small_collection_languages: list[str]
     facets_default_order: str
     enabled_entry_points: list[str]
+    description: str | None = None
+    # A plain int, not a PositiveInt: the "greater than zero" rule belongs to
+    # LibrarySettings.featured_lane_size. Checking it here as well would state
+    # it twice, and a bad size would be reported as a raw pydantic error rather
+    # than in the same form as the other settings.
+    featured_lane_size: int | None = None
+    facets_default_available: str | None = None
+    filtered_audiences: list[str] | None = None
+    # Named for the "Filtered categories" label the admin interface shows. The
+    # underlying library setting is still called `filtered_genres`.
+    filtered_categories: list[str] | None = None
 
 
-class LibrarySettingsController(AdminPermissionsControllerMixin):
+class LibrarySettingsController(AdminPermissionsControllerMixin, LoggerMixin):
     def __init__(self, manager: CirculationManager) -> None:
         self._db = manager._db
 
@@ -74,28 +96,52 @@ class LibrarySettingsController(AdminPermissionsControllerMixin):
         libraries = self._db.query(Library).order_by(Library.name).all()
         admin = get_request_admin(default=None)
 
-        for library in libraries:
-            # Only include libraries this admin has librarian access to.
-            if not admin or not admin.is_librarian(library):
-                continue
+        # Only include libraries this admin has librarian access to.
+        visible_libraries = [
+            library for library in libraries if admin and admin.is_librarian(library)
+        ]
+        visible_library_ids = [library.id for library in visible_libraries]
 
+        # The announcements and the logo are both reported for every visible
+        # library below. Fetch each in a single query, rather than one query
+        # per library.
+        #
+        # Both queries are keyed to the visible libraries rather than eager
+        # loaded on the query above, so that an admin who can see a few of the
+        # libraries on this circulation manager doesn't pull every library's
+        # rows -- LibraryLogo in particular is a table of its own precisely so
+        # that its images aren't loaded when they aren't needed.
+        announcements_by_library: dict[int, list[Announcement]] = defaultdict(list)
+        for announcement in self._db.scalars(
+            Announcement.announcements_for_libraries(visible_library_ids)
+        ):
+            announcements_by_library[announcement.library_id].append(announcement)
+
+        logos_by_library = {
+            logo.library_id: logo
+            for logo in self._db.scalars(
+                select(LibraryLogo).where(
+                    LibraryLogo.library_id.in_(visible_library_ids)
+                )
+            )
+        }
+
+        for library in visible_libraries:
             settings = library.settings_dict
 
             # TODO: It would be nice to make this more sane in the future, but right now the admin interface
             #  is expecting the "announcements" field to be a JSON string, within the JSON document we send,
             #  so it ends up being double-encoded. This is a quick fix to make it work without modifying the
             #  admin interface.
-            db_announcements = (
-                self._db.execute(Announcement.library_announcements(library))
-                .scalars()
-                .all()
-            )
-            announcements = [x.to_data().as_dict() for x in db_announcements]
+            announcements = [
+                x.to_data().as_dict() for x in announcements_by_library[library.id]
+            ]
             if announcements:
                 settings["announcements"] = json.dumps(announcements)
 
-            if library.logo:
-                settings["logo"] = library.logo.data_url
+            logo = logos_by_library.get(library.id)
+            if logo:
+                settings["logo"] = logo.data_url
 
             libraries_response += [
                 dict(
@@ -209,7 +255,15 @@ class LibrarySettingsController(AdminPermissionsControllerMixin):
                     "large_collection_languages": ["en"],
                     "small_collection_languages": ["es"],
                     "facets_default_order": "added",
-                    "enabled_entry_points": ["All", "Book", "Audio"]
+                    "enabled_entry_points": ["All", "Book", "Audio"],
+
+                    # The remaining fields are optional. Anything left out
+                    # keeps the default that LibrarySettings defines.
+                    "description": "A library for testing",
+                    "featured_lane_size": 35,
+                    "facets_default_available": "now",
+                    "filtered_audiences": ["Research"],
+                    "filtered_categories": ["Erotica", "Horror"]
                 },
                 ...
             ]
@@ -311,7 +365,7 @@ class LibrarySettingsController(AdminPermissionsControllerMixin):
         library.short_name = library_import_info.short_name
 
         # Build settings dictionary
-        settings_data = {
+        settings_data: dict[str, Any] = {
             "website": library_import_info.website_url,
             "help_email": library_import_info.patron_support_email,
             "large_collection_languages": library_import_info.large_collection_languages,
@@ -320,14 +374,59 @@ class LibrarySettingsController(AdminPermissionsControllerMixin):
             "enabled_entry_points": library_import_info.enabled_entry_points,
         }
 
+        # The remaining settings are optional. Only pass along the ones the
+        # import actually supplied, so that LibrarySettings fills in its own
+        # default for anything left out.
+        optional_settings: dict[str, Any] = {
+            # Named `description` in the CSV and the request, because that is
+            # what the column has always been called; the setting it feeds is
+            # `library_description`.
+            "library_description": library_import_info.description,
+            "featured_lane_size": library_import_info.featured_lane_size,
+            "facets_default_available": library_import_info.facets_default_available,
+            "filtered_audiences": library_import_info.filtered_audiences,
+            "filtered_genres": library_import_info.filtered_categories,
+        }
+        settings_data.update(
+            {
+                key: value
+                for key, value in optional_settings.items()
+                if value is not None
+            }
+        )
+
         # Validate settings using LibrarySettings model
         try:
             validated_settings = LibrarySettings(**settings_data)
             library.settings_dict = validated_settings.model_dump()
+        except ProblemDetailException as e:
+            # LibrarySettings reports a validation failure as a
+            # ProblemDetailException, and it doesn't always choose
+            # INVALID_CONFIGURATION_OPTION: a bad language code raises
+            # UNKNOWN_LANGUAGE, and a missing field raises
+            # INCOMPLETE_CONFIGURATION. Keep whichever it picked, since it says
+            # more than the generic one, and add the name of the library, which
+            # is what an operator needs in order to find the row at fault.
+            reason = e.problem_detail.detail or e.problem_detail.title
+            raise ProblemDetailException(
+                problem_detail=e.problem_detail.detailed(
+                    f"Invalid settings for library '{library_import_info.name}': {reason}"
+                )
+            )
         except Exception as e:
+            # Anything that isn't a validation failure is a bug in our code
+            # rather than a problem with this row. Each library is imported in
+            # its own savepoint, so reporting it against this one library keeps
+            # a single bug from abandoning an import of a hundred others. Log it
+            # with a traceback, though, so that it can't be mistaken for an
+            # operator's mistake and quietly ignored.
+            self.log.exception(
+                "Unexpected error applying the imported settings for library " "'%s'.",
+                library_import_info.name,
+            )
             raise ProblemDetailException(
                 problem_detail=INVALID_CONFIGURATION_OPTION.detailed(
-                    f"Invalid settings for library '{library_import_info.name}': {str(e)}"
+                    f"Invalid settings for library '{library_import_info.name}': {e}"
                 )
             )
 

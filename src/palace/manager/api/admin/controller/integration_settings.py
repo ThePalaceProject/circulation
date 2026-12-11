@@ -6,11 +6,12 @@ from typing import Any, NamedTuple
 
 import flask
 from flask import Response
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session, selectinload
 from werkzeug.datastructures import ImmutableMultiDict
 
 from palace.util.log import LoggerMixin
 
+from palace.manager.api.admin.controller.base import AdminPermissionsControllerMixin
 from palace.manager.api.admin.problem_details import (
     CANNOT_CHANGE_PROTOCOL,
     FAILED_TO_RUN_SELF_TESTS,
@@ -125,19 +126,38 @@ class IntegrationSettingsController[T: HasIntegrationConfiguration[BaseSettings]
         library_info.update(library_configuration.settings_dict)
         return library_info
 
+    def configured_services_query(self) -> Query[IntegrationConfiguration]:
+        """The query whose services `configured_services` reports on.
+
+        Override this to load whatever an overridden `configured_service_info`
+        reads off a service, so that it is fetched along with the services
+        rather than one query per service.
+        """
+        return (
+            self._db.query(IntegrationConfiguration)
+            .filter(IntegrationConfiguration.goal == self.registry.goal)
+            # The library configurations, and the library each one belongs to,
+            # are read for every service below. Left lazy, they would be two
+            # queries per service plus one per library configuration.
+            .options(
+                selectinload(
+                    IntegrationConfiguration.library_configurations
+                ).selectinload(IntegrationLibraryConfiguration.library)
+            )
+            .order_by(IntegrationConfiguration.name)
+        )
+
     @property
     def configured_services(self) -> list[dict[str, Any]]:
         """Return a list of all currently configured services for the controller's goal.
 
         If you need to add additional information to the service info dict that gets returned to the
-        admin UI, override the configured_service_info method instead of this one.
+        admin UI, override the configured_service_info method instead of this one. If that
+        information comes off a relationship, override configured_services_query as well, so that
+        it isn't fetched one service at a time.
         """
         configured_services = []
-        for service in (
-            self._db.query(IntegrationConfiguration)
-            .filter(IntegrationConfiguration.goal == self.registry.goal)
-            .order_by(IntegrationConfiguration.name)
-        ):
+        for service in self.configured_services_query():
             service_info = self.configured_service_info(service)
             if service_info is None:
                 continue
@@ -146,7 +166,10 @@ class IntegrationSettingsController[T: HasIntegrationConfiguration[BaseSettings]
             if issubclass(api, HasLibraryIntegrationConfiguration):
                 libraries = []
                 for library_settings in sorted(
-                    service.library_configurations, key=lambda x: x.library.name
+                    service.library_configurations,
+                    # A library's name is nullable, and sorting a mix of
+                    # strings and None raises.
+                    key=lambda x: x.library.name or "",
                 ):
                     library_info = self.configured_service_library_info(
                         library_settings
@@ -441,7 +464,18 @@ class IntegrationSettingsController[T: HasIntegrationConfiguration[BaseSettings]
 
 class IntegrationSettingsSelfTestsController[
     T: HasIntegrationConfiguration[BaseSettings]
-](IntegrationSettingsController[T], ABC):
+](IntegrationSettingsController[T], AdminPermissionsControllerMixin, ABC):
+    # The service info fields that the self tests endpoint returns. Settings can
+    # hold credentials, and the admin UI's self tests screen doesn't use them.
+    SELF_TEST_INFO_KEYS = frozenset(
+        {"id", "name", "protocol", "goal", "self_test_results"}
+    )
+
+    @staticmethod
+    def _only_keys(info: dict[str, Any], keys: frozenset[str]) -> dict[str, Any]:
+        """Return a copy of ``info`` that has only the keys in ``keys``."""
+        return {key: value for key, value in info.items() if key in keys}
+
     @abstractmethod
     def run_self_tests(
         self, integration: IntegrationConfiguration
@@ -493,7 +527,10 @@ class IntegrationSettingsSelfTestsController[
         Generic request handler for GET and POST requests to the self tests endpoint.
         This is often used by implementations that don't need to do any additional
         processing of the request data.
+
+        Only system admins can view or run self tests.
         """
+        self.require_system_admin()
         if not identifier:
             return MISSING_IDENTIFIER
         try:
@@ -506,15 +543,19 @@ class IntegrationSettingsSelfTestsController[
 
     def self_tests_process_get(self, identifier: int) -> Response:
         """
-        Return all the details for a given integration along with the self test results
-        for the integration as a JSON response.
+        Return the self test results for a given integration as a JSON response.
 
-        TODO: It doesn't seem like all the details for an integration should be contained
-          in the `self_test_results` key. But this is what the admin ui expects, so for now
-          we'll return everything in that key.
+        The response holds only the fields in `SELF_TEST_INFO_KEYS`, never the
+        integration's settings. It is nested in the `self_test_results` key because
+        this is what the admin UI expects.
+
+        This method does not check permissions. Code that calls it must first call
+        `require_system_admin()`, as `process_self_tests` does.
         """
         integration = self.get_existing_service(identifier)
         info = self.configured_service_info(integration)
+        if info is not None:
+            info = self._only_keys(info, self.SELF_TEST_INFO_KEYS)
         return Response(
             json_serializer({"self_test_results": info}),
             status=200,
@@ -525,6 +566,9 @@ class IntegrationSettingsSelfTestsController[
         """
         Attempt to run the self tests for the given integration and return a response
         indicating whether we were able to run the self tests or not.
+
+        This method does not check permissions. Code that calls it must first call
+        `require_system_admin()`, as `process_self_tests` does.
         """
         integration = self.get_existing_service(identifier)
         results = self.run_self_tests(integration)

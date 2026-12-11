@@ -14,10 +14,13 @@ from typing import IO, Any
 from celery import shared_task
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles.numbers import FORMAT_TEXT
 from sqlalchemy import (
+    Numeric,
     bindparam,
     case,
+    cast,
     exists,
     false,
     func,
@@ -268,21 +271,70 @@ def _stringify_cell_value(value: Any) -> str:
     return str(value)
 
 
+def _sanitize_cell_value(value: str) -> str:
+    """Strip characters that Excel does not permit in worksheet cells.
+
+    Some imported metadata contains stray control characters (e.g. a U+001F unit
+    separator embedded in a contributor name). openpyxl rejects these with an
+    ``IllegalCharacterError``, which would fail the whole report, so we remove
+    them. The same regex openpyxl validates with is used here, so anything that
+    survives is guaranteed to be writable. Tab, newline and carriage return are
+    not matched by that regex and are therefore preserved.
+    """
+    return ILLEGAL_CHARACTERS_RE.sub("", value)
+
+
+# Leading characters that a spreadsheet application treats as the start of a
+# formula when it parses a CSV. Excel's own xlsx parser only does this for "=",
+# but its CSV importer (and Google Sheets) also act on these.
+_CSV_FORMULA_PREFIXES = frozenset({"=", "+", "-", "@", "\t", "\r"})
+
+
+def _escape_csv_formula(value: Any) -> Any:
+    """Neutralize a value a spreadsheet would otherwise parse as a formula.
+
+    Imported metadata is attacker-influenced -- it comes from third-party feeds --
+    so a title or contributor name beginning with ``=`` would be evaluated when
+    library staff open the CSV in Excel or Sheets. Prefixing with an apostrophe is
+    the conventional mitigation.
+
+    Note that this genuinely changes the CSV data: Excel only hides a leading
+    apostrophe that was typed into a cell, so on CSV import the apostrophe is part
+    of the value. Staff will see ``'=HYPERLINK(...)`` and any script reading the
+    CSV gets the apostrophe too. Blocking the formula is worth that cost, but the
+    CSV is no longer byte-identical to the xlsx (see ``_write_reports``).
+
+    Only ``str`` values are touched, so genuine numbers (written unquoted by
+    ``QUOTE_NONNUMERIC``) keep their type -- a negative *number* is unaffected,
+    though a negative number that arrives as a *string* is escaped.
+    """
+    if isinstance(value, str) and value[:1] in _CSV_FORMULA_PREFIXES:
+        return f"'{value}"
+    return value
+
+
 def _cell_value(key: str, value: Any, stringify_cols: frozenset[str]) -> Any:
     """Convert a cell value for report output (shared by CSV and Excel writers).
 
     For columns in stringify_cols, forces the value to a plain string.
     Enum values are converted using their .value attribute.
     Timezone-aware datetimes are formatted as strings for Excel compatibility.
+    String values from the database are stripped of characters that Excel
+    disallows, so that both writers see the same value. The CSV writer may then
+    add a formula-escaping apostrophe on top of this; see ``_write_reports``.
     """
     if key in stringify_cols:
-        return _stringify_cell_value(value)
+        return _sanitize_cell_value(_stringify_cell_value(value))
     if value is None:
         return ""
     if isinstance(value, enum.Enum):
+        # Enum values are declared in our own source, so they can't carry
+        # illegal characters and don't need sanitizing.
         return str(value.value)
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+    if isinstance(value, str):
+        return _sanitize_cell_value(value)
     return value
 
 
@@ -296,7 +348,10 @@ def _write_csv_rows(
     writer.writerow(keys)
     for row in rows:
         writer.writerow(
-            [_cell_value(key, row.get(key, ""), stringify_cols) for key in keys]
+            [
+                _escape_csv_formula(_cell_value(key, row.get(key, ""), stringify_cols))
+                for key in keys
+            ]
         )
     csv_file.flush()
 
@@ -322,6 +377,13 @@ def _write_excel_rows(
         for key in keys:
             value = _cell_value(key, row.get(key, ""), stringify_cols)
             cell = WriteOnlyCell(ws, value=value)
+            if isinstance(value, str):
+                # openpyxl stores any "="-prefixed string as a formula cell, which
+                # Excel then evaluates. Pin string values to the text type so
+                # imported metadata can't become executable. This is a no-op for
+                # strings openpyxl already typed as text. Note that number_format
+                # is presentation only and does NOT prevent this.
+                cell.data_type = "s"
             if key in stringify_cols:
                 cell.number_format = FORMAT_TEXT
             data_row.append(cell)
@@ -358,8 +420,14 @@ def _write_reports(
 ) -> None:
     """Execute a query once and write both CSV and Excel from the buffered results.
 
-    This avoids running the same heavy query twice and guarantees that the CSV
-    and Excel files contain identical data from the same query execution.
+    This avoids running the same heavy query twice, so both files are built from
+    a single query execution.
+
+    The two files are no longer byte-identical: formula-like strings get a leading
+    apostrophe in the CSV (see ``_escape_csv_formula``), while the xlsx blocks the
+    same formulas by pinning the cell to the text type and so keeps the value
+    unchanged. Don't "fix" that difference away, and don't compare the two files
+    cell by cell.
     """
     stringify_cols = frozenset(columns_to_stringify or ())
     keys, rows = _fetch_report_rows(db, query, sql_params, row_transform)
@@ -526,17 +594,62 @@ def _licenses_lateral() -> Lateral:
     )
 
 
-def _library_loans_lateral() -> Lateral:
-    """How many loans are active for this item in this library?"""
+def _active_loans_lateral(*, this_library_only: bool) -> Lateral:
+    """How many loans are active for this item?
+
+    Counts ``Loan`` rows rather than deriving a number from the pool's availability
+    counters, because those counters cannot express a loan count for every pool type.
+    An ``AGGREGATED`` (ODL) pool recomputes ``licenses_owned`` from its licenses as
+    ``min(checkouts_left, terms_concurrency)``, and a checkout decrements
+    ``checkouts_left``, so a loan shrinks the owned and available counts together and
+    cancels itself out. An ``UNLIMITED`` pool holds all four counters at zero by
+    design. In both cases the loans themselves are recorded, so counting them is both
+    exact and uniform across pool types.
+
+    A loan is active until it expires. Expired loans are deleted by
+    ``celery.tasks.reaper.loan_reaper``, but only for ``METERED`` and ``AGGREGATED``
+    pools (it filters on ``LicensePool.metered_or_equivalent_type``), and only when
+    that task next runs. So expired rows linger between runs, and on ``UNLIMITED``
+    and open-access pools they are never reaped at all; either way they have to be
+    excluded here.
+
+    :param this_library_only: Restrict the count to loans held by patrons of the
+        library the report is being generated for. When False, every library sharing
+        the collection is counted.
+    """
     loan_alias = aliased(Loan)
     patron_alias = aliased(Patron)
-    return lateral(
-        select(func.count(loan_alias.id).label("active_loan_count"))
-        .join(patron_alias, loan_alias.patron_id == patron_alias.id)
-        .where(
-            loan_alias.license_pool_id == LicensePool.id,
-            patron_alias.library_id == Library.id,
+    unexpired = loan_alias.end.is_(None) | (loan_alias.end > func.now())
+    query = select(func.count(loan_alias.id).label("active_loan_count")).where(
+        loan_alias.license_pool_id == LicensePool.id,
+        unexpired,
+    )
+    if this_library_only:
+        query = query.join(patron_alias, loan_alias.patron_id == patron_alias.id).where(
+            patron_alias.library_id == Library.id
         )
+    return lateral(query)
+
+
+def _library_hold_ratio(lib_holds: Lateral) -> ColumnElement[Any]:
+    """How many holds does this library have per owned copy?
+
+    Returns -1 when the item has no owned copies, since the ratio is undefined.
+
+    The numerator is cast to ``Numeric`` because both operands are otherwise integral,
+    and PostgreSQL's integer division discards the fractional part of the result at any
+    magnitude: 7 holds against 2 copies would report 3 rather than 3.5, and any ratio
+    below 1.0 would report 0.
+    """
+    active_hold_count = func.coalesce(lib_holds.c.active_hold_count, 0)
+    return case(
+        (
+            LicensePool.licenses_owned > 0,
+            func.round(
+                cast(active_hold_count, Numeric) / LicensePool.licenses_owned, 2
+            ),
+        ),
+        else_=-1,
     )
 
 
@@ -680,7 +793,8 @@ def palace_inventory_activity_report_query() -> Select:
     wg_subquery = _comma_separated_sorted_work_genre_list_subquery()
     collection_sharing = _is_shared_collection_lateral()
     lib_holds = _library_holds_lateral()
-    lib_loans = _library_loans_lateral()
+    lib_loans = _active_loans_lateral(this_library_only=True)
+    shared_loans = _active_loans_lateral(this_library_only=False)
 
     return (
         select(
@@ -708,7 +822,7 @@ def palace_inventory_activity_report_query() -> Select:
             case(
                 (
                     collection_sharing.c.is_shared_collection,
-                    LicensePool.licenses_reserved,
+                    func.coalesce(shared_loans.c.active_loan_count, 0),
                 ),
                 else_=-1,
             ).label("shared_active_loan_count"),
@@ -722,14 +836,7 @@ def palace_inventory_activity_report_query() -> Select:
                 ),
                 else_=-1,
             ).label("shared_active_hold_count"),
-            case(
-                (
-                    LicensePool.licenses_owned > 0,
-                    func.coalesce(lib_holds.c.active_hold_count, 0)
-                    / LicensePool.licenses_owned,
-                ),
-                else_=-1,
-            ).label("library_hold_ratio"),
+            _library_hold_ratio(lib_holds).label("library_hold_ratio"),
         )
         .select_from(LicensePool)
         .join(Identifier, LicensePool.identifier_id == Identifier.id)
@@ -750,6 +857,7 @@ def palace_inventory_activity_report_query() -> Select:
         .outerjoin(wg_subquery, Work.id == wg_subquery.c.work_id)
         .outerjoin(lib_holds, true())
         .outerjoin(lib_loans, true())
+        .outerjoin(shared_loans, true())
         .join(collection_sharing, true())
         .where(
             Library.id == bindparam("library_id"),

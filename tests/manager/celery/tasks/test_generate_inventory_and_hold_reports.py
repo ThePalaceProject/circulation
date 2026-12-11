@@ -31,10 +31,15 @@ from palace.manager.celery.tasks.generate_inventory_and_hold_reports import (
 from palace.manager.integration.license.opds.opds1.settings import OPDSImporterSettings
 from palace.manager.integration.license.overdrive.api import OverdriveAPI
 from palace.manager.sqlalchemy.model.classification import Genre, Subject
+from palace.manager.sqlalchemy.model.collection import Collection
 from palace.manager.sqlalchemy.model.identifier import Identifier
 from palace.manager.sqlalchemy.model.library import Library
-from palace.manager.sqlalchemy.model.licensing import LicensePoolStatus
+from palace.manager.sqlalchemy.model.licensing import (
+    LicensePoolStatus,
+    LicensePoolType,
+)
 from palace.manager.sqlalchemy.model.patron import Hold
+from palace.manager.sqlalchemy.model.work import Work
 from palace.manager.sqlalchemy.util import (
     get_one_or_create,
     tuple_to_numericrange,
@@ -275,6 +280,191 @@ def test_generate_csv_report_quotes_target_age(
 
     # target_age "5-8" must be quoted to avoid Excel interpreting it as date/formula
     assert '"5-8"' in csv_content
+
+
+def test_generate_excel_report_strips_illegal_characters(
+    db: DatabaseTransactionFixture,
+):
+    """Control characters in the data don't blow up Excel generation.
+
+    Imported metadata sometimes carries stray control characters (e.g. a U+001F
+    unit separator inside a contributor name). openpyxl refuses to write them,
+    so they are stripped rather than failing the whole report.
+    """
+    query = select(
+        literal("Ja\x1fne Doe").label("author"),
+        literal("Ti\x0btle").label("title"),
+        literal("line1\nline2\ttabbed").label("notes"),
+        literal("97803064\x1f06157").label("identifier"),
+    )
+
+    excel_file = io.BytesIO()
+    excel_file.name = "test_report.xlsx"
+
+    generate_excel_report(
+        db=db.session,
+        excel_file=excel_file,
+        sql_params={},
+        query=query,
+        columns_to_stringify={"identifier"},
+    )
+
+    excel_file.seek(0)
+    wb = load_workbook(io.BytesIO(excel_file.getvalue()))
+    ws = wb.active
+    assert ws is not None
+    headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+    values = {
+        header: ws.cell(row=2, column=index + 1).value
+        for index, header in enumerate(headers)
+    }
+    assert values["author"] == "Jane Doe"
+    # Stringified columns go through a separate branch of the sanitizer.
+    assert values["identifier"] == "9780306406157"
+    assert values["title"] == "Title"
+    # Tab, newline and carriage return are legal and must be preserved.
+    assert values["notes"] == "line1\nline2\ttabbed"
+
+
+def test_generate_csv_report_strips_illegal_characters(
+    db: DatabaseTransactionFixture,
+):
+    """The CSV output is sanitized identically to the Excel output.
+
+    ``identifier`` is a stringified column, so it exercises the
+    ``_stringify_cell_value`` branch of the sanitizer as well.
+    """
+    query = select(
+        literal("Ja\x1fne Doe").label("author"),
+        literal("97803064\x1f06157").label("identifier"),
+    )
+
+    csv_file = io.StringIO()
+    csv_file.name = "test_report.csv"
+
+    generate_csv_report(
+        db=db.session,
+        csv_file=csv_file,
+        sql_params={},
+        query=query,
+        columns_to_stringify={"identifier"},
+    )
+
+    csv_file.seek(0)
+    rows = list(csv.reader(io.StringIO(csv_file.getvalue())))
+    assert rows[1] == ["Jane Doe", "9780306406157"]
+
+
+def test_generate_excel_report_does_not_create_formulas(
+    db: DatabaseTransactionFixture,
+):
+    """Imported metadata is never written as an executable formula.
+
+    openpyxl stores any "="-prefixed string as a formula cell, so a contributor
+    name or title from a third-party feed could otherwise be evaluated when
+    library staff open the report.
+    """
+    payload = '=HYPERLINK("http://example.com/evil","Click")'
+    query = select(
+        literal(payload).label("author"),
+        literal("=1+1").label("title"),
+        literal("normal value").label("collection_name"),
+    )
+
+    excel_file = io.BytesIO()
+    excel_file.name = "test_report.xlsx"
+
+    generate_excel_report(
+        db=db.session,
+        excel_file=excel_file,
+        sql_params={},
+        query=query,
+    )
+
+    excel_file.seek(0)
+    ws = load_workbook(io.BytesIO(excel_file.getvalue())).active
+    assert ws is not None
+    headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+    cells = {
+        header: ws.cell(row=2, column=index + 1) for index, header in enumerate(headers)
+    }
+
+    # Stored as text, not as a formula, and the text is preserved verbatim.
+    assert cells["author"].data_type == "s"
+    assert cells["author"].value == payload
+    assert cells["title"].data_type == "s"
+    assert cells["title"].value == "=1+1"
+    assert cells["collection_name"].value == "normal value"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        pytest.param(
+            '=HYPERLINK("http://x","c")', '\'=HYPERLINK("http://x","c")', id="equals"
+        ),
+        pytest.param("+1+1", "'+1+1", id="plus"),
+        pytest.param("-1+1", "'-1+1", id="minus"),
+        pytest.param("@SUM(A1)", "'@SUM(A1)", id="at"),
+        pytest.param("\tlead-tab", "'\tlead-tab", id="tab"),
+        pytest.param("\rlead-cr", "'\rlead-cr", id="carriage-return"),
+        pytest.param("5-8", "5-8", id="target-age-untouched"),
+        pytest.param("Jane Doe", "Jane Doe", id="plain-untouched"),
+    ],
+)
+def test_generate_csv_report_escapes_formulas(
+    db: DatabaseTransactionFixture,
+    value: str,
+    expected: str,
+):
+    """Formula-like strings are neutralized in the CSV, ordinary values are not."""
+    query = select(literal(value).label("author"))
+
+    csv_file = io.StringIO()
+    csv_file.name = "test_report.csv"
+
+    generate_csv_report(
+        db=db.session,
+        csv_file=csv_file,
+        sql_params={},
+        query=query,
+    )
+
+    csv_file.seek(0)
+    rows = list(csv.reader(io.StringIO(csv_file.getvalue())))
+    assert rows[1][0] == expected
+
+
+def test_generate_csv_report_leaves_negative_numbers_numeric(
+    db: DatabaseTransactionFixture,
+):
+    """A real negative number is not mistaken for a formula.
+
+    "-" is in the CSV escape set, but only ``str`` values are escaped, so numeric
+    columns keep their type. Asserted on the raw CSV text rather than the parsed
+    row, because ``csv.reader`` yields strings either way and would hide the
+    difference between an unquoted number and a quoted string.
+    """
+    query = select(
+        literal(-5).label("int_col"),
+        literal(-5.5).label("float_col"),
+        literal("-5").label("str_col"),
+    )
+
+    csv_file = io.StringIO()
+    csv_file.name = "test_report.csv"
+
+    generate_csv_report(
+        db=db.session,
+        csv_file=csv_file,
+        sql_params={},
+        query=query,
+    )
+
+    csv_file.seek(0)
+    data_line = csv_file.getvalue().splitlines()[1]
+    # Numbers stay unquoted and unescaped; only the string form is escaped.
+    assert data_line == '-5,-5.5,"\'-5"'
 
 
 def test_only_active_collections_are_included(
@@ -912,7 +1102,7 @@ def test_generate_report(
                 # Activity report specific fields for book with holds
                 assert int(row["total_library_allowed_concurrent_users"]) == 1
                 assert int(row["library_active_loan_count"]) == 0
-                # Collection is shared (library2 was added), licenses_reserved defaults to 0
+                # Collection is shared (library2 was added), and no patron has a loan
                 assert int(row["shared_active_loan_count"]) == 0
                 assert int(row["library_active_hold_count"]) == 3
                 assert (
@@ -1133,6 +1323,223 @@ def test_inventory_report_visibility_columns(
     suppressed_row = row_for(suppressed_work)
     assert suppressed_row["visible"] == "false"
     assert suppressed_row["visibility_status"] == "manually suppressed"
+
+
+def _activity_report_rows(
+    db: DatabaseTransactionFixture, library: Library, *collections: Collection
+) -> list[dict[str, str]]:
+    """Run the activity report for a library and return its rows."""
+    csv_file = io.StringIO()
+    csv_file.name = "test_activity_report.csv"
+    generate_csv_report(
+        db=db.session,
+        csv_file=csv_file,
+        sql_params={
+            "library_id": library.id,
+            "integration_ids": tuple(
+                c.integration_configuration.id for c in collections
+            ),
+        },
+        query=palace_inventory_activity_report_query(),
+    )
+    csv_file.seek(0)
+    return list(csv.DictReader(csv_file))
+
+
+def test_inventory_activity_report_hold_ratio(
+    db: DatabaseTransactionFixture,
+    services_fixture: ServicesFixture,
+):
+    """library_hold_ratio is a real ratio, not integer division.
+
+    The numbers come from a title in a real report (PP-4552): 31 holds against
+    61 owned copies, which was being reported as 0.
+    """
+    library = db.library(short_name="test_library")
+    collection = create_test_opds_collection(
+        "Ratio Collection", "RatioSource", db, library
+    )
+    ds = collection.data_source
+    assert ds is not None
+
+    def work_with(licenses_owned: int, holds: int) -> Work:
+        work = db.work(
+            data_source_name=ds.name, collection=collection, with_license_pool=True
+        )
+        pool = work.license_pools[0]
+        pool.licenses_owned = licenses_owned
+        for _ in range(holds):
+            get_one_or_create(
+                db.session,
+                Hold,
+                patron=db.patron(library=library),
+                license_pool=pool,
+                position=1,
+                start=utc_now(),
+                end=utc_now() + timedelta(days=1),
+            )
+        return work
+
+    fraction_below_one_work = work_with(licenses_owned=61, holds=31)
+    fraction_above_one_work = work_with(licenses_owned=2, holds=7)
+    whole_ratio_work = work_with(licenses_owned=2, holds=6)
+    no_holds_work = work_with(licenses_owned=4, holds=0)
+    no_copies_work = work_with(licenses_owned=0, holds=2)
+
+    rows = _activity_report_rows(db, library, collection)
+
+    def ratio_for(work: Work) -> float:
+        identifier_value = work.presentation_edition.primary_identifier.identifier
+        row = next(r for r in rows if r["identifier"] == identifier_value)
+        return float(row["library_hold_ratio"])
+
+    # 31 / 61 = 0.508..., rounded to two places. Integer division reported 0.
+    assert ratio_for(fraction_below_one_work) == pytest.approx(0.51)
+    # 7 / 2. Truncation discards the fraction above 1.0 too, reporting 3 rather than 3.5.
+    assert ratio_for(fraction_above_one_work) == pytest.approx(3.5)
+    # Only whole-number ratios came through the truncation unchanged.
+    assert ratio_for(whole_ratio_work) == pytest.approx(3.0)
+    assert ratio_for(no_holds_work) == pytest.approx(0.0)
+    # The ratio is undefined without owned copies, and reports the -1 sentinel.
+    assert ratio_for(no_copies_work) == -1
+
+
+def test_inventory_activity_report_loan_counts(
+    db: DatabaseTransactionFixture,
+    services_fixture: ServicesFixture,
+):
+    """Loan counts come from Loan rows, and are scoped and filtered consistently."""
+    library = db.library(short_name="test_library")
+    other_library = db.library(short_name="other_library")
+    collection = create_test_opds_collection(
+        "Shared Collection", "SharedSource", db, library
+    )
+    # A second library on the collection is what makes it shared, which is what
+    # enables the shared_* columns.
+    collection.associated_libraries = [library, other_library]
+    ds = collection.data_source
+    assert ds is not None
+
+    work = db.work(
+        data_source_name=ds.name, collection=collection, with_license_pool=True
+    )
+    pool = work.license_pools[0]
+    start = utc_now() - timedelta(days=7)
+    unexpired = utc_now() + timedelta(days=1)
+
+    # This library: 2 active loans, plus an expired one that must not be counted.
+    pool.loan_to(db.patron(library=library), start=start, end=unexpired)
+    pool.loan_to(db.patron(library=library), start=start, end=None)
+    pool.loan_to(
+        db.patron(library=library), start=start, end=utc_now() - timedelta(minutes=1)
+    )
+    # The other library: 3 active loans, plus an expired one.
+    for _ in range(3):
+        pool.loan_to(db.patron(library=other_library), start=start, end=unexpired)
+    pool.loan_to(
+        db.patron(library=other_library),
+        start=start,
+        end=utc_now() - timedelta(minutes=1),
+    )
+
+    rows = _activity_report_rows(db, library, collection)
+    assert len(rows) == 1
+
+    assert int(rows[0]["library_active_loan_count"]) == 2
+    # The library's own loans are a subset of the shared count, never an addend.
+    assert int(rows[0]["shared_active_loan_count"]) == 5
+
+
+@pytest.mark.parametrize(
+    "pool_type",
+    [
+        pytest.param(LicensePoolType.AGGREGATED, id="odl"),
+        pytest.param(LicensePoolType.UNLIMITED, id="unlimited"),
+        pytest.param(LicensePoolType.METERED, id="metered"),
+    ],
+)
+def test_inventory_activity_report_loan_counts_by_pool_type(
+    db: DatabaseTransactionFixture,
+    services_fixture: ServicesFixture,
+    pool_type: LicensePoolType,
+):
+    """Loan counts are exact for every pool type.
+
+    The availability counters cannot express a loan count for all of these. An ODL
+    pool cancels a loan out of `licenses_owned` as `checkouts_left` falls, and an
+    unlimited pool holds every counter at zero. Counting Loan rows sidesteps both.
+    """
+    library = db.library(short_name="test_library")
+    other_library = db.library(short_name="other_library")
+    collection = create_test_opds_collection("Collection", "Source", db, library)
+    collection.associated_libraries = [library, other_library]
+    ds = collection.data_source
+    assert ds is not None
+
+    work = db.work(
+        data_source_name=ds.name, collection=collection, with_license_pool=True
+    )
+    pool = work.license_pools[0]
+    pool.type = pool_type
+
+    if pool_type == LicensePoolType.AGGREGATED:
+        # An ODL license with exactly one checkout left. Borrowing it drives
+        # licenses_owned, licenses_available and licenses_reserved all to zero.
+        license = db.license(
+            pool=pool,
+            status=LicenseStatus.available,
+            checkouts_left=1,
+            checkouts_available=1,
+            terms_concurrency=1,
+        )
+        license.checkout()
+        license.loan_to(db.patron(library=library), end=utc_now() + timedelta(days=1))
+        pool.update_availability_from_licenses()
+        assert pool.licenses_owned == 0
+    elif pool_type == LicensePoolType.UNLIMITED:
+        # Unlimited pools are imported with every counter pinned to zero.
+        pool.licenses_owned = 0
+        pool.licenses_available = 0
+        pool.licenses_reserved = 0
+        pool.patrons_in_hold_queue = 0
+        pool.loan_to(db.patron(library=library), end=utc_now() + timedelta(days=1))
+    else:
+        pool.licenses_owned = 5
+        pool.licenses_available = 4
+        pool.licenses_reserved = 0
+        pool.loan_to(db.patron(library=library), end=utc_now() + timedelta(days=1))
+
+    rows = _activity_report_rows(db, library, collection)
+    assert len(rows) == 1
+    # One patron holds a loan, whatever the counters say about it.
+    assert int(rows[0]["library_active_loan_count"]) == 1
+    assert int(rows[0]["shared_active_loan_count"]) == 1
+
+
+def test_inventory_activity_report_shared_loan_count_unshared_collection(
+    db: DatabaseTransactionFixture,
+    services_fixture: ServicesFixture,
+):
+    """A collection only this library uses reports the -1 sentinel, not a count."""
+    library = db.library(short_name="test_library")
+    collection = create_test_opds_collection(
+        "Unshared Collection", "UnsharedSource", db, library
+    )
+    ds = collection.data_source
+    assert ds is not None
+
+    work = db.work(
+        data_source_name=ds.name, collection=collection, with_license_pool=True
+    )
+    work.license_pools[0].loan_to(
+        db.patron(library=library), end=utc_now() + timedelta(days=1)
+    )
+
+    rows = _activity_report_rows(db, library, collection)
+    assert len(rows) == 1
+    assert int(rows[0]["library_active_loan_count"]) == 1
+    assert int(rows[0]["shared_active_loan_count"]) == -1
+    assert int(rows[0]["shared_active_hold_count"]) == -1
 
 
 @pytest.mark.parametrize(

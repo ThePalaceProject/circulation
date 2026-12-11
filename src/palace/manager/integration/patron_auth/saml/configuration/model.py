@@ -1,13 +1,17 @@
+import html
+import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from functools import cache
 from re import Pattern
 from threading import Lock
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, NamedTuple
 
 from annotated_types import Ge, Le
-from flask_babel import lazy_gettext as _
+from flask_babel import LazyString, lazy_gettext as _
 from frozendict import frozendict
 from onelogin.saml2.settings import OneLogin_Saml2_Settings
 from pydantic import PositiveInt, field_validator
@@ -21,6 +25,7 @@ from palace.manager.api.authentication.base import (
     AuthProviderLibrarySettings,
     AuthProviderSettings,
 )
+from palace.manager.core.config import CannotLoadConfiguration
 from palace.manager.integration.patron_auth.saml.configuration.problem_details import (
     SAML_GENERIC_PARSING_ERROR,
     SAML_INCORRECT_FILTER_EXPRESSION,
@@ -28,8 +33,19 @@ from palace.manager.integration.patron_auth.saml.configuration.problem_details i
     SAML_INCORRECT_PATRON_ID_REGULAR_EXPRESSION,
     SAML_INCORRECT_PRIVATE_KEY,
 )
+from palace.manager.integration.patron_auth.saml.configuration.promotion import (
+    ACCEPT_RELAY_STATE_PROMOTE_LABEL_ENV_VAR,
+    ALLOW_PROMOTION_ENV_VAR,
+    DEFAULT_ACCEPT_RELAY_STATE_PROMOTE_LABEL,
+    DEFAULT_ALLOW_PROMOTION,
+    promotion_configuration,
+)
 from palace.manager.integration.patron_auth.saml.configuration.service_provider import (
     ACS_SELECTION_POLICY_ENV_VAR,
+    METADATA_ENV_VAR,
+    METADATA_FILE_ENV_VAR,
+    PRIVATE_KEY_ENV_VAR,
+    PRIVATE_KEY_FILE_ENV_VAR,
     SamlServiceProviderConfiguration,
 )
 from palace.manager.integration.patron_auth.saml.metadata.federations import incommon
@@ -45,6 +61,7 @@ from palace.manager.integration.patron_auth.saml.metadata.model import (
 from palace.manager.integration.patron_auth.saml.metadata.parser import (
     SAMLMetadataParser,
     SAMLMetadataParsingError,
+    SAMLMetadataParsingResult,
 )
 from palace.manager.integration.settings import (
     BaseSettings,
@@ -58,10 +75,19 @@ from palace.manager.sqlalchemy.model.saml import (
     SAMLFederation,
 )
 from palace.manager.util.filter import FilterExpression, FilterExpressionError
+from palace.manager.util.string_helpers import oxford_comma_join
 
 
 class SAMLConfigurationError(BasePalaceException):
     """Raised in the case of any configuration errors."""
+
+
+class SAMLUnknownIdentityProviderError(SAMLConfigurationError):
+    """Raised when no configured identity provider has the requested entity ID.
+
+    This is a mismatch between a client and us. The client's configuration may be
+    old or incorrect, or ours may be missing (removed or never added) or incorrect.
+    """
 
 
 class FederatedIdentityProviderOptions:
@@ -225,38 +251,333 @@ AUTHN_CONTEXT_COMPARISON_LABELS: Final[Mapping[SAMLAuthnContextComparison, str]]
 )
 
 
+# Names shown in the administrative interface for the web catalog promotion settings.
+PROMOTION_LABELS: Final[Mapping[bool, str]] = frozendict(
+    {True: "Allow promotion", False: "Do not allow promotion"}
+)
+RELAY_STATE_PROMOTE_LABEL_LABELS: Final[Mapping[bool, str]] = frozendict(
+    {True: "Accept a relay state label", False: "Ignore a relay state label"}
+)
+
+
+def _promotion_setting_description(
+    intro: str,
+    system_wide_default: Callable[[], bool | None],
+    built_in_default: bool,
+    labels: Mapping[bool, str],
+    env_var: str,
+) -> LazyString:
+    """Returns the description of a web catalog promotion setting.
+
+    The description is built when the form is shown, so it states the
+    system-wide default currently in effect.
+
+    :param intro: What the setting does
+    :param system_wide_default: Returns the default set by the environment, or
+        None if it sets none
+    :param built_in_default: Default used when the environment sets none
+    :param labels: Names of the setting's values
+    :param env_var: Environment variable that sets the default
+    """
+
+    def describe() -> str:
+        configured = system_wide_default()
+        if configured is None:
+            default = (
+                f"'{labels[built_in_default]}'. The {env_var} environment variable "
+                "can override it."
+            )
+        else:
+            default = (
+                f"'{labels[configured]}' (set by the {env_var} environment variable)."
+            )
+        return (
+            f"{intro} Leave unset to use the system-wide default, which is "
+            f"currently {default}"
+        )
+
+    return LazyString(describe)
+
+
+def _validate_xml_metadata(
+    xml_metadata: str, metadata_type: str
+) -> list[SAMLMetadataParsingResult]:
+    """Parses SAML metadata.
+
+    :param xml_metadata: The metadata to parse
+    :param metadata_type: The kind of provider the metadata is for, for the error message
+    :raises SettingsValidationError: If the metadata cannot be parsed
+    """
+    try:
+        return SAMLMetadataParser().parse(xml_metadata)
+    except SAMLMetadataParsingError as exception:
+        logging.getLogger(__name__).exception(
+            "An unexpected exception occurred during parsing of SAML metadata"
+        )
+        message = f"{metadata_type}'s metadata has incorrect format: {str(exception)}"
+        raise SettingsValidationError(
+            problem_detail=SAML_INCORRECT_METADATA.detailed(message)
+        ) from exception
+    except Exception as exception:
+        logging.getLogger(__name__).exception(
+            "An unexpected exception occurred during parsing of SAML metadata"
+        )
+        message = str(exception)
+        raise SettingsValidationError(
+            problem_detail=SAML_GENERIC_PARSING_ERROR.detailed(message)
+        ) from exception
+
+
+# The Service Provider value validators are module functions, not methods of
+# SAMLWebSSOAuthSettings, because they run before the class name exists.
+# ``Annotated`` caches its arguments, so it hashes each FormMetadata while the
+# class body runs, and hashing a LazyString description renders it. Rendering
+# an SP setting's description runs the environment check, which calls these
+# validators.
+#
+# As a result, the environment check runs at import, before logging is
+# configured. A problem with the environment's SP configuration is logged once,
+# to stderr, without the configured log format. The cached result is reused,
+# so the problem is not logged again, but the admin form still shows it.
+def _validate_sp_xml_metadata_value(xml_metadata: str, value_from: str) -> None:
+    """Ensure that SP metadata is valid.
+
+    :param xml_metadata: The metadata to check, which must not be empty
+    :param value_from: Where the metadata came from, for the error message
+    :raises SettingsValidationError: If the metadata is not valid
+    """
+    providers = _validate_xml_metadata(xml_metadata, "Service Provider")
+    if len(providers) != 1:
+        raise SettingsValidationError(
+            problem_detail=SAML_INCORRECT_METADATA.detailed(
+                f"Service Provider's XML metadata (from {value_from}) must contain exactly one declaration of SPSSODescriptor"
+            )
+        )
+
+
+def _validate_sp_private_key_value(key: str, value_from: str) -> None:
+    """Ensure that an SP private key is in a valid format.
+
+    :param key: The key to check, with surrounding whitespace removed
+    :param value_from: Where the key came from, for the error message
+    :raises SettingsValidationError: If the key is not in a valid format
+    """
+    # Ensure that the key has the required header and footer text. Some
+    # keys encode their algorithm in their body. Other do not and, thus,
+    # must hint it in their header/footer.
+    if not re.fullmatch(
+        r"\s*-----BEGIN.*PRIVATE KEY-----.+-----END.*PRIVATE KEY-----\s*",
+        key,
+        re.DOTALL,
+    ):
+        raise SettingsValidationError(
+            problem_detail=SAML_INCORRECT_PRIVATE_KEY.detailed(
+                f"Service Provider's Private Key (from {value_from}) is not in a valid format. "
+                "The value must include the '-----BEGIN ...-----' header and '-----END ...-----' footer text."
+            )
+        )
+
+
+def _sp_metadata_environment_source(
+    sp_configuration: SamlServiceProviderConfiguration,
+) -> str | None:
+    """Returns the environment variable that provides the SP metadata, if any.
+
+    The value is checked the same way the setting's validator checks it.
+
+    :raises SettingsValidationError: If the environment's metadata is not valid
+    """
+    if not (metadata := sp_configuration.get_metadata()):
+        return None
+    _validate_sp_xml_metadata_value(metadata, "environment")
+    return METADATA_FILE_ENV_VAR if sp_configuration.metadata_file else METADATA_ENV_VAR
+
+
+def _sp_private_key_environment_source(
+    sp_configuration: SamlServiceProviderConfiguration,
+) -> str | None:
+    """Returns the environment variable that provides the SP private key, if any.
+
+    The value is checked the same way the setting's validator checks it.
+
+    :raises SettingsValidationError: If the environment's private key is not valid
+    """
+    if not (key := (sp_configuration.get_private_key() or "").strip()):
+        return None
+    _validate_sp_private_key_value(key, "environment")
+    return (
+        PRIVATE_KEY_FILE_ENV_VAR
+        if sp_configuration.private_key_file
+        else PRIVATE_KEY_ENV_VAR
+    )
+
+
+# Errors that mean the environment's SAML Service Provider configuration is not valid.
+_INVALID_SP_ENVIRONMENT_ERRORS: Final = (
+    CannotLoadConfiguration,
+    OSError,
+    UnicodeDecodeError,
+    SettingsValidationError,
+)
+
+
+class SPEnvironmentCheck(NamedTuple):
+    """What the environment provides for one Service Provider setting."""
+
+    # False if the environment's SAML Service Provider configuration is not valid.
+    valid: bool
+    # The environment variable that provides a valid value, or None if none does.
+    source: str | None
+    # The reason the configuration is not valid, or None if it is valid.
+    reason: str | None = None
+
+
+@cache
+def sp_environment_check(
+    environment_source: Callable[[SamlServiceProviderConfiguration], str | None],
+) -> SPEnvironmentCheck:
+    """Checks what the environment provides for a Service Provider setting.
+
+    The admin form uses the result to decide whether the setting is required.
+
+    The result is cached for the life of the process. Environment variables do
+    not change while the process runs. Without the cache, each form request
+    would parse the metadata again and log any parsing error again.
+
+    Limitation: the files named by PALACE_SAML_SP_METADATA_FILE and
+    PALACE_SAML_SP_PRIVATE_KEY_FILE can change while the app runs. The form
+    does not show such a change until the app restarts. Saving still reads the
+    environment, so a save that depends on a changed file reports any problem.
+    To show file changes without a restart, the cache must expire. For example,
+    it could expire when a file's modification time changes, or after a set time.
+
+    :param environment_source: Returns the environment variable that provides
+        the setting's value, or None if none does
+    """
+    try:
+        return SPEnvironmentCheck(
+            valid=True,
+            source=environment_source(SamlServiceProviderConfiguration()),
+        )
+    except _INVALID_SP_ENVIRONMENT_ERRORS as exception:
+        # A SettingsValidationError's message is only its problem title, so use
+        # the detail, which names the problem and where the value came from.
+        reason = (
+            exception.problem_detail.detail
+            if isinstance(exception, SettingsValidationError)
+            else None
+        ) or str(exception)
+        SamlServiceProviderConfiguration.logger().warning(
+            f"SAML Service Provider configuration in the environment is not valid: {reason}"
+        )
+        return SPEnvironmentCheck(valid=False, source=None, reason=reason)
+
+
+@dataclass(frozen=True)
+class _SPEnvironmentSetting:
+    """A Service Provider setting whose value the environment can provide.
+
+    The setting is required only when the environment does not provide a valid
+    value. The required flag and the description use the same cached check
+    (see :func:`sp_environment_check`), so they always agree.
+
+    :param intro: What the setting is
+    :param environment_source: Returns the environment variable that provides
+        the setting's value, or None if no variable provides one
+    :param env_vars: Environment variables that can provide the value
+    """
+
+    intro: str
+    environment_source: Callable[[SamlServiceProviderConfiguration], str | None]
+    env_vars: Sequence[str]
+
+    def required(self) -> bool:
+        """Whether the setting is required, given the environment.
+
+        If the environment's configuration is not valid, the setting is required.
+        """
+        check = sp_environment_check(self.environment_source)
+        return not check.valid or check.source is None
+
+    def description(self) -> LazyString:
+        """Returns the setting's description, built each time the form is sent."""
+        return LazyString(self._describe)
+
+    def _describe(self) -> str:
+        """States whether the setting is required, and why."""
+        check = sp_environment_check(self.environment_source)
+        if not check.valid:
+            # The form shows the description as HTML, so escape the reason.
+            status = (
+                "Required, because the SAML Service Provider configuration in the "
+                f"environment is not valid: {html.escape(check.reason or '')}"
+            )
+        elif source := check.source:
+            status = (
+                f"Optional, because the {source} environment variable provides "
+                "a value. Leave empty to use the environment's value, or enter "
+                "a value here to override it."
+            )
+        else:
+            status = (
+                "Required, because the environment does not provide a value. "
+                f"Set {oxford_comma_join(self.env_vars, 'or')} in the environment "
+                "to make this setting optional."
+            )
+        return f"{self.intro}<br><br>{status}"
+
+
+_SP_METADATA_SETTING: Final = _SPEnvironmentSetting(
+    intro=(
+        "SAML metadata of the Circulation Manager's Service Provider in an XML format. "
+        "MUST contain exactly one SPSSODescriptor tag with at least one "
+        "AssertionConsumerService tag with Binding attribute set to "
+        "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST."
+    ),
+    environment_source=_sp_metadata_environment_source,
+    env_vars=(METADATA_ENV_VAR, METADATA_FILE_ENV_VAR),
+)
+_SP_PRIVATE_KEY_SETTING: Final = _SPEnvironmentSetting(
+    intro="Private key used for encrypting SAML requests.",
+    environment_source=_sp_private_key_environment_source,
+    env_vars=(PRIVATE_KEY_ENV_VAR, PRIVATE_KEY_FILE_ENV_VAR),
+)
+
+
 class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
     """SAML Web SSO Authentication settings"""
 
-    service_provider_xml_metadata: Annotated[
+    non_federated_identity_provider_xml_metadata: Annotated[
         str | None,
         FormMetadata(
-            label="Service Provider's XML Metadata",
+            label="IdP: XML Metadata",
             description=(
-                "SAML metadata of the Circulation Manager's Service Provider in an XML format. "
-                "MUST contain exactly one SPSSODescriptor tag with at least one "
-                "AssertionConsumerService tag with Binding attribute set to "
-                "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST. "
-                "Leave empty to use environment configuration (PALACE_SAML_SP_METADATA or PALACE_SAML_SP_METADATA_FILE)."
+                "SAML metadata of Identity Providers in an XML format. "
+                "MAY contain multiple IDPSSODescriptor tags but each of them MUST contain "
+                "at least one SingleSignOnService tag with Binding attribute set to "
+                "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect."
             ),
             type=FormFieldType.TEXTAREA,
             use_monospace_font=True,
         ),
     ] = None
-    service_provider_private_key: Annotated[
-        str | None,
+    federated_identity_provider_entity_ids: Annotated[
+        list[str] | None,
         FormMetadata(
-            label="Service Provider's Private Key",
-            description="Private key used for encrypting SAML requests. "
-            "Leave empty to use environment configuration (PALACE_SAML_SP_PRIVATE_KEY or PALACE_SAML_SP_PRIVATE_KEY_FILE).",
-            type=FormFieldType.TEXTAREA,
-            use_monospace_font=True,
+            label="IdP: Federated IdPs",
+            description=(
+                "List of federated (for example, from InCommon Federation) IdPs supported by this authentication provider. "
+                "Try to type the name of the IdP to find it in the list."
+            ),
+            type=FormFieldType.MENU,
+            options=FederatedIdentityProviderOptions(),
+            patron_auth_filter_context=True,
         ),
     ] = None
     service_provider_acs_selection_policy: Annotated[
         SAMLACSSelectionPolicy | None,
         FormMetadata(
-            label="Assertion Consumer Service Endpoint Selection",
+            label="IdP: Expected SP ACS Endpoint",
             description=(
                 "(Optional) How we choose which Assertion Consumer Service (ACS) endpoint "
                 "(if any) to name in authentication requests when the Service Provider "
@@ -282,14 +603,170 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
             },
         ),
     ] = None
+    patron_id_attributes: Annotated[
+        list[str] | None,
+        FormMetadata(
+            label=_("Patron ID: SAML Attributes"),
+            description=_(
+                "List of SAML attributes that MAY contain a unique patron ID. "
+                "The attributes will be scanned sequentially in the order you chose them, "
+                "and the first existing attribute will be used to extract a unique patron ID."
+                "<br>"
+                "NOTE: If a SAML attribute contains several values, only the first will be used."
+            ),
+            type=FormFieldType.MENU,
+            options={attribute.name: attribute.name for attribute in SAMLAttributeType},
+            format="narrow",
+            patron_auth_filter_context=True,
+        ),
+    ] = None
+    patron_id_use_name_id: Annotated[
+        bool,
+        FormMetadata(
+            label=_("Patron ID: SAML NameID"),
+            description=_(
+                "Configuration setting indicating whether SAML NameID should be searched for a unique patron ID. "
+                "NameID is only used as a fallback when no configured SAML attribute yields a patron ID. "
+                "TRANSIENT NameIDs are never used, regardless of this setting."
+            ),
+            type=FormFieldType.SELECT,
+            options={
+                True: "Use SAML NameID",
+                False: "Do NOT use SAML NameID",
+            },
+            patron_auth_filter_context=True,
+        ),
+    ] = True
+    patron_id_regular_expression: Annotated[
+        Pattern | None,
+        FormMetadata(
+            label="Patron ID: Regular Expression",
+            description=(
+                "Regular expression used to extract a unique patron ID from the attributes "
+                "specified in <b>Patron ID: SAML Attributes</b> and/or NameID "
+                "(if it's enabled in <b>Patron ID: SAML NameID</b>). "
+                "<br>"
+                "The expression MUST contain a named group <b>patron_id</b> used to match the patron ID. "
+                "For example:"
+                "<br>"
+                "<pre>"
+                "{the_regex_pattern}"
+                "</pre>"
+                "The expression will extract the <b>patron_id</b> from the first SAML attribute that matches "
+                "or NameID if it matches the expression."
+            ),
+            use_monospace_font=True,
+        ),
+    ] = None
+    filter_expression: Annotated[
+        str | None,
+        FormMetadata(
+            label="Authorization Filter: Expression",
+            description=(
+                "A Python expression that may restrict a patron's access based on their"
+                " SAML Subject and other settings."
+                " When present, it must evaluate to True in order for the patron to gain access."
+                " If a per-library <b>Authorization Filter: Expression</b> is also configured,"
+                " both must evaluate to True."
+                " The current UTC date is available as 'today_utc' (year, month, day)."
+                "<br>"
+                "<br>"
+                "For example, if you want to limit access to only those patrons for whom the"
+                ' "eduPersonEntitlement" attribute has the value "eresources", use the following expression:'
+                "<br>"
+                "<pre>"
+                """
+        "urn:mace:nyu.edu:entl:lib:eresources" == subject.attribute_statement.attributes["eduPersonEntitlement"].values[0]
+        """
+                "</pre>"
+                "<br>"
+                'If "eduPersonEntitlement" can have multiple values, you can use the following expression:'
+                "<br>"
+                "<pre>"
+                """
+        "urn:mace:nyu.edu:entl:lib:eresources" in subject.attribute_statement.attributes["eduPersonEntitlement"].values
+        """
+                "</pre>"
+            ),
+            type=FormFieldType.TEXTAREA,
+            use_monospace_font=True,
+        ),
+    ] = None
+    # Note: the key-ordering caveat in the description below is a JSONB storage
+    # side effect — PostgreSQL sorts all object keys when storing/retrieving JSONB.
+    extra_data: Annotated[
+        dict[str, Any] | list[Any] | int | float | bool | str | None,
+        FormMetadata(
+            label="Authorization Filter: Extra Data",
+            description=(
+                "Extra data available to patron filter expressions via the"
+                " 'integration.extra_data' context variable."
+                " Accepts any JSON value (object, array, string, number, boolean, or null)."
+                "<br>"
+                "Note: Dictionary/object key order may not be preserved after saving."
+            ),
+            type=FormFieldType.JSON,
+            patron_auth_filter_context=True,
+            use_monospace_font=True,
+        ),
+    ] = None
+    promote_libraries: Annotated[
+        bool | None,
+        FormMetadata(
+            label="Web Catalog: Promote Libraries",
+            description=_promotion_setting_description(
+                "Whether the web catalog may promote the libraries that use this "
+                "integration, to make them easier to find, when a patron's sign-in "
+                "starts at the identity provider rather than in a Palace app or the "
+                "web catalog.",
+                lambda: promotion_configuration().allow_promotion,
+                DEFAULT_ALLOW_PROMOTION,
+                PROMOTION_LABELS,
+                ALLOW_PROMOTION_ENV_VAR,
+            ),
+            type=FormFieldType.SELECT,
+            options={"": "Use system-wide default", **PROMOTION_LABELS},
+        ),
+    ] = None
+    promote_label_from_relay_state: Annotated[
+        bool | None,
+        FormMetadata(
+            label="Web Catalog: Relay State Promote Label",
+            description=_promotion_setting_description(
+                "Whether to accept a label in the relay state (the promoteLabel "
+                "query parameter of the RelayState that the identity provider "
+                "sends, which some identity providers call the start URL). An "
+                "accepted label replaces this integration's <b>Web Catalog: "
+                "Promote Label</b>.",
+                lambda: promotion_configuration().accept_relay_state_promote_label,
+                DEFAULT_ACCEPT_RELAY_STATE_PROMOTE_LABEL,
+                RELAY_STATE_PROMOTE_LABEL_LABELS,
+                ACCEPT_RELAY_STATE_PROMOTE_LABEL_ENV_VAR,
+            ),
+            type=FormFieldType.SELECT,
+            options={"": "Use system-wide default", **RELAY_STATE_PROMOTE_LABEL_LABELS},
+        ),
+    ] = None
+    promote_label: Annotated[
+        str | None,
+        FormMetadata(
+            label="Web Catalog: Promote Label",
+            description=(
+                "The label sent to the web catalog for the promoted libraries. Leave "
+                "empty to use this integration's name. A label in the relay state "
+                "replaces this one when <b>Web Catalog: Relay State Promote "
+                "Label</b> accepts it."
+            ),
+        ),
+    ] = None
     requested_authn_context_classes: Annotated[
         list[SAMLAuthnContextClass],
         FormMetadata(
-            label="Requested Authentication Methods",
+            label="Authentication: Requested Methods",
             description=(
                 "Authentication methods (SAML authentication context classes) that the "
                 "Identity Provider will be asked to use, compared according to "
-                "<b>Requested Authentication Method Comparison</b>. "
+                "<b>Authentication: Requested Method Comparison</b>. "
                 "If none are selected, no requirement is sent and the Identity Provider "
                 "chooses how to authenticate the patron. Selecting none is the most "
                 "compatible choice for IdPs that offer passwordless methods such as "
@@ -340,10 +817,10 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
     requested_authn_context_comparison: Annotated[
         SAMLAuthnContextComparison,
         FormMetadata(
-            label="Requested Authentication Method Comparison",
+            label="Authentication: Requested Method Comparison",
             description=(
                 "How the Identity Provider should compare the authentication method it "
-                "uses against the <b>Requested Authentication Methods</b> list. The "
+                "uses against the <b>Authentication: Requested Methods</b> list. The "
                 "comparison applies to the list as a whole. It has no effect when no "
                 "methods are selected."
                 '<details style="margin-top: 0.5em;">'
@@ -374,92 +851,10 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
             },
         ),
     ] = SAMLAuthnContextComparison.EXACT
-    federated_identity_provider_entity_ids: Annotated[
-        list[str] | None,
-        FormMetadata(
-            label="List of Federated IdPs",
-            description=(
-                "List of federated (for example, from InCommon Federation) IdPs supported by this authentication provider. "
-                "Try to type the name of the IdP to find it in the list."
-            ),
-            type=FormFieldType.MENU,
-            options=FederatedIdentityProviderOptions(),
-            patron_auth_filter_context=True,
-        ),
-    ] = None
-    patron_id_use_name_id: Annotated[
-        bool,
-        FormMetadata(
-            label=_("Patron ID: SAML NameID"),
-            description=_(
-                "Configuration setting indicating whether SAML NameID should be searched for a unique patron ID. "
-                "NameID is only used as a fallback when no configured SAML attribute yields a patron ID. "
-                "TRANSIENT NameIDs are never used, regardless of this setting."
-            ),
-            type=FormFieldType.SELECT,
-            options={
-                True: "Use SAML NameID",
-                False: "Do NOT use SAML NameID",
-            },
-            patron_auth_filter_context=True,
-        ),
-    ] = True
-    patron_id_attributes: Annotated[
-        list[str] | None,
-        FormMetadata(
-            label=_("Patron ID: SAML Attributes"),
-            description=_(
-                "List of SAML attributes that MAY contain a unique patron ID. "
-                "The attributes will be scanned sequentially in the order you chose them, "
-                "and the first existing attribute will be used to extract a unique patron ID."
-                "<br>"
-                "NOTE: If a SAML attribute contains several values, only the first will be used."
-            ),
-            type=FormFieldType.MENU,
-            options={attribute.name: attribute.name for attribute in SAMLAttributeType},
-            format="narrow",
-            patron_auth_filter_context=True,
-        ),
-    ] = None
-    patron_id_regular_expression: Annotated[
-        Pattern | None,
-        FormMetadata(
-            label="Patron ID: Regular expression",
-            description=(
-                "Regular expression used to extract a unique patron ID from the attributes "
-                "specified in <b>Patron ID: SAML Attributes</b> and/or NameID "
-                "(if it's enabled in <b>Patron ID: SAML NameID</b>). "
-                "<br>"
-                "The expression MUST contain a named group <b>patron_id</b> used to match the patron ID. "
-                "For example:"
-                "<br>"
-                "<pre>"
-                "{the_regex_pattern}"
-                "</pre>"
-                "The expression will extract the <b>patron_id</b> from the first SAML attribute that matches "
-                "or NameID if it matches the expression."
-            ),
-            use_monospace_font=True,
-        ),
-    ] = None
-    non_federated_identity_provider_xml_metadata: Annotated[
-        str | None,
-        FormMetadata(
-            label="Identity Provider's XML metadata",
-            description=(
-                "SAML metadata of Identity Providers in an XML format. "
-                "MAY contain multiple IDPSSODescriptor tags but each of them MUST contain "
-                "at least one SingleSignOnService tag with Binding attribute set to "
-                "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect."
-            ),
-            type=FormFieldType.TEXTAREA,
-            use_monospace_font=True,
-        ),
-    ] = None
     session_lifetime: Annotated[
         PositiveInt | None,
         FormMetadata(
-            label="Session Lifetime",
+            label="Authentication: Session Lifetime",
             description=(
                 "This configuration setting determines how long "
                 "a session created by the SAML authentication provider will live in days. "
@@ -474,61 +869,30 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
             patron_auth_filter_context=True,
         ),
     ] = None
-    filter_expression: Annotated[
+    service_provider_xml_metadata: Annotated[
         str | None,
         FormMetadata(
-            label="Filter Expression",
-            description=(
-                "A Python expression that may restrict a patron's access based on their"
-                " SAML Subject and other settings."
-                " When present, it must evaluate to True in order for the patron to gain access."
-                " If a per-library Filter Expression is also configured, both must evaluate to True."
-                " The current UTC date is available as 'today_utc' (year, month, day)."
-                "<br>"
-                "<br>"
-                "For example, if you want to limit access to only those patrons for whom the"
-                ' "eduPersonEntitlement" attribute has the value "eresources", use the following expression:'
-                "<br>"
-                "<pre>"
-                """
-        "urn:mace:nyu.edu:entl:lib:eresources" == subject.attribute_statement.attributes["eduPersonEntitlement"].values[0]
-        """
-                "</pre>"
-                "<br>"
-                'If "eduPersonEntitlement" can have multiple values, you can use the following expression:'
-                "<br>"
-                "<pre>"
-                """
-        "urn:mace:nyu.edu:entl:lib:eresources" in subject.attribute_statement.attributes["eduPersonEntitlement"].values
-        """
-                "</pre>"
-            ),
+            label="SP: XML Metadata",
+            description=_SP_METADATA_SETTING.description(),
             type=FormFieldType.TEXTAREA,
             use_monospace_font=True,
+            required=_SP_METADATA_SETTING.required,
         ),
     ] = None
-    # Note: the key-ordering caveat in the description below is a JSONB storage
-    # side effect — PostgreSQL sorts all object keys when storing/retrieving JSONB.
-    extra_data: Annotated[
-        dict[str, Any] | list[Any] | int | float | bool | str | None,
+    service_provider_private_key: Annotated[
+        str | None,
         FormMetadata(
-            label="Extra Data",
-            description=(
-                "Extra data available to patron filter expressions via the"
-                " 'integration.extra_data' context variable."
-                " Accepts any JSON value (object, array, string, number, boolean, or null)."
-                "<br>"
-                "Note: Dictionary/object key order may not be preserved after saving."
-            ),
-            type=FormFieldType.JSON,
-            patron_auth_filter_context=True,
+            label="SP: Private Key",
+            description=_SP_PRIVATE_KEY_SETTING.description(),
+            type=FormFieldType.TEXTAREA,
             use_monospace_font=True,
+            required=_SP_PRIVATE_KEY_SETTING.required,
         ),
     ] = None
     service_provider_strict_mode: Annotated[
         int,
         FormMetadata(
-            label="Service Provider's Strict Mode",
+            label="SP: Strict Mode",
             description=(
                 "If strict is 1, then the Python Toolkit will reject unsigned or unencrypted messages "
                 "if it expects them to be signed or encrypted. Also, it will reject the messages "
@@ -541,37 +905,12 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
     service_provider_debug_mode: Annotated[
         int,
         FormMetadata(
-            label="Service Provider's Debug Mode",
+            label="SP: Debug Mode",
             description="Enable debug mode (outputs errors).",
         ),
         Ge(0),
         Le(1),
     ] = 0
-
-    @classmethod
-    def validate_xml_metadata(cls, v: str, metadata_type: str):
-        metadata_parser = SAMLMetadataParser()
-        try:
-            providers = metadata_parser.parse(v)
-        except SAMLMetadataParsingError as exception:
-            cls.logger().exception(
-                "An unexpected exception occurred during parsing of SAML metadata"
-            )
-            message = (
-                f"{metadata_type}'s metadata has incorrect format: {str(exception)}"
-            )
-            raise SettingsValidationError(
-                problem_detail=SAML_INCORRECT_METADATA.detailed(message)
-            ) from exception
-        except Exception as exception:
-            cls.logger().exception(
-                "An unexpected exception occurred during parsing of SAML metadata"
-            )
-            message = str(exception)
-            raise SettingsValidationError(
-                problem_detail=SAML_GENERIC_PARSING_ERROR.detailed(message)
-            ) from exception
-        return providers
 
     @field_validator("service_provider_xml_metadata")
     @classmethod
@@ -601,18 +940,11 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
             raise SettingsValidationError(
                 problem_detail=INCOMPLETE_CONFIGURATION.detailed(
                     "Service Provider's XML Metadata is required. "
-                    "Provide it here or set PALACE_SAML_SP_METADATA or PALACE_SAML_SP_METADATA_FILE in the environment."
+                    f"Provide it here or set {METADATA_ENV_VAR} or {METADATA_FILE_ENV_VAR} in the environment."
                 )
             )
 
-        providers = cls.validate_xml_metadata(xml_metadata, "Service Provider")
-        if len(providers) != 1:
-            raise SettingsValidationError(
-                problem_detail=SAML_INCORRECT_METADATA.detailed(
-                    f"Service Provider's XML metadata (from {value_from}) must contain exactly one declaration of SPSSODescriptor"
-                )
-            )
-
+        _validate_sp_xml_metadata_value(xml_metadata, value_from)
         return v
 
     @field_validator("service_provider_private_key")
@@ -639,32 +971,18 @@ class SAMLWebSSOAuthSettings(AuthProviderSettings, LoggerMixin):
             raise SettingsValidationError(
                 problem_detail=INCOMPLETE_CONFIGURATION.detailed(
                     "Service Provider's Private Key is required. "
-                    "Provide it here or set PALACE_SAML_SP_PRIVATE_KEY or PALACE_SAML_SP_PRIVATE_KEY_FILE in the environment."
+                    f"Provide it here or set {PRIVATE_KEY_ENV_VAR} or {PRIVATE_KEY_FILE_ENV_VAR} in the environment."
                 )
             )
 
-        # Ensure that the key has the required header and footer text. Some
-        # keys encode their algorithm in their body. Other do not and, thus,
-        # must hint it in their header/footer.
-        if not re.fullmatch(
-            r"\s*-----BEGIN.*PRIVATE KEY-----.+-----END.*PRIVATE KEY-----\s*",
-            key,
-            re.DOTALL,
-        ):
-            raise SettingsValidationError(
-                problem_detail=SAML_INCORRECT_PRIVATE_KEY.detailed(
-                    f"Service Provider's Private Key (from {value_from}) is not in a valid format. "
-                    "The value must include the '-----BEGIN ...-----' header and '-----END ...-----' footer text."
-                )
-            )
-
+        _validate_sp_private_key_value(key, value_from)
         return v
 
     @field_validator("non_federated_identity_provider_xml_metadata")
     @classmethod
     def validate_idp_xml_metadata(cls, v: str):
         if v is not None:
-            providers = cls.validate_xml_metadata(v, "Identity Provider")
+            providers = _validate_xml_metadata(v, "Identity Provider")
             if len(providers) == 0:
                 message = "Identity Provider's XML metadata must contain at least one declaration of IDPSSODescriptor"
                 raise SettingsValidationError(
@@ -700,7 +1018,7 @@ class SAMLWebSSOAuthLibrarySettings(AuthProviderLibrarySettings):
     filter_expression: Annotated[
         str | None,
         FormMetadata(
-            label="Filter Expression",
+            label="Authorization Filter: Expression",
             description=(
                 "A Python expression that may restrict a patron's access to this library"
                 " based on their SAML Subject and other settings."
@@ -708,7 +1026,8 @@ class SAMLWebSSOAuthLibrarySettings(AuthProviderLibrarySettings):
                 " access to this library."
                 "<br>"
                 "<br>"
-                "Refer to the integration-level Filter Expression setting for expression"
+                "Refer to the integration-level <b>Authorization Filter: Expression</b> setting"
+                " for expression"
                 " syntax and examples."
             ),
             type=FormFieldType.TEXTAREA,
@@ -803,15 +1122,7 @@ class SAMLOneLoginConfiguration(LoggerMixin):
 
         :raise: SAMLParsingError
         """
-        identity_providers = []
-
-        if self._configuration.non_federated_identity_provider_xml_metadata:
-            parsing_results = self._metadata_parser.parse(
-                self._configuration.non_federated_identity_provider_xml_metadata
-            )
-            identity_providers = [
-                parsing_result.provider for parsing_result in parsing_results
-            ]
+        identity_providers = self._load_non_federated_identity_providers()
 
         if self._configuration.federated_identity_provider_entity_ids:
             for identity_provider_metadata in self._get_federated_identity_providers(
@@ -906,6 +1217,37 @@ class SAMLOneLoginConfiguration(LoggerMixin):
             service_provider.private_key = private_key
 
         return service_provider
+
+    def _load_non_federated_identity_providers(
+        self,
+    ) -> list[SAMLIdentityProviderMetadata]:
+        """Parses the IdPs in the non-federated IdP metadata setting.
+
+        :raise: SAMLMetadataParsingError
+        """
+        xml_metadata = self._configuration.non_federated_identity_provider_xml_metadata
+        if not xml_metadata:
+            return []
+        return [result.provider for result in self._metadata_parser.parse(xml_metadata)]
+
+    def get_identity_provider_entity_ids(self) -> frozenset[str]:
+        """Returns the entity IDs of the IdPs this configuration accepts.
+
+        Federated IdPs are read from the settings without loading their metadata.
+        If the non-federated IdP metadata cannot be parsed, its IdPs are left out.
+        """
+        entity_ids = set(
+            self._configuration.federated_identity_provider_entity_ids or []
+        )
+        try:
+            non_federated = self._load_non_federated_identity_providers()
+        except SAMLMetadataParsingError:
+            self.log.warning(
+                "Unable to parse the non-federated IdP metadata; leaving its IdPs out"
+            )
+        else:
+            entity_ids.update(provider.entity_id for provider in non_federated)
+        return frozenset(entity_ids)
 
     def get_identity_providers(self, db: Session) -> list[SAMLIdentityProviderMetadata]:
         """Returns identity providers
@@ -1047,7 +1389,7 @@ class SAMLOneLoginConfiguration(LoggerMixin):
         ]
 
         if not identity_providers:
-            raise SAMLConfigurationError(
+            raise SAMLUnknownIdentityProviderError(
                 _(
                     "There is no identity provider with entityID = {}".format(
                         idp_entity_id
