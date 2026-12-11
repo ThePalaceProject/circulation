@@ -19,6 +19,7 @@ from palace.manager.integration.catalog.marc.settings import (
 from palace.manager.service.integration_registry.catalog_services import (
     CatalogServicesRegistry,
 )
+from palace.manager.service.sitewide import periodicals_enabled
 from palace.manager.sqlalchemy.model.collection import Collection
 from palace.manager.sqlalchemy.model.contributor import Contribution
 from palace.manager.sqlalchemy.model.discovery_service_registration import (
@@ -358,6 +359,20 @@ class MarcExporter(
                 raiseload("*"),
             )
         )
+
+        if not periodicals_enabled():
+            # Every other patron-facing surface is gated by the search filter,
+            # but this export reads the database directly, so it needs its own
+            # gate. A record written here reaches the library's ILS, where a
+            # patron can find it and follow its link back to the circulation
+            # manager. Leaving them out is enough: marc_export queues a full
+            # export on every run, so the next one after the setting goes on
+            # picks up the issues that were skipped.
+            query = query.where(
+                ~Work.presentation_edition.has(
+                    Edition.medium == Edition.PERIODICAL_MEDIUM
+                )
+            )
 
         if last_updated:
             query = query.where(Work.last_update_time > last_updated)

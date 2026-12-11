@@ -5,12 +5,17 @@ from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import pytest
+from dependency_injector.wiring import Provide
 from pydantic_settings import PydanticBaseSettingsSource
 from pytest import MonkeyPatch
 
 from palace.manager.core.config import CannotLoadConfiguration
 from palace.manager.integration.settings import BaseSettings
-from palace.manager.service.sitewide import SitewideConfiguration
+from palace.manager.service.sitewide import (
+    SitewideConfiguration,
+    periodicals_enabled,
+)
+from tests.fixtures.services import ServicesFixture
 
 
 class SitewideConfigurationFixture:
@@ -238,3 +243,29 @@ class TestSitewideConfiguration:
         with context:
             config = SitewideConfiguration()
             assert config.quicksight_authorized_arns == expected
+
+
+class TestPeriodicalsEnabled:
+    def test_an_unwired_container_hides_periodicals(self) -> None:
+        # Before the container is wired, the injected value is the Provide
+        # marker, which is truthy. Passing it explicitly is the same value
+        # injection would supply then, and it does not depend on whether some
+        # earlier test in this session wired the container.
+        marker = Provide["config.sitewide.periodicals_enabled"]
+        assert bool(marker) is True
+        assert periodicals_enabled(enabled=marker) is False
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_reads_the_wired_value(
+        self, services_fixture: ServicesFixture, enabled: bool
+    ) -> None:
+        services_fixture.set_sitewide_config_option("periodicals_enabled", enabled)
+        assert periodicals_enabled() is enabled
+
+    def test_nothing_but_true_counts_as_on(self) -> None:
+        # The comparison against True, rather than a plain truth test, is what
+        # makes the two cases above come out the way they do. Changing it to
+        # bool(enabled) would reveal periodicals wherever the container has not
+        # been wired.
+        assert periodicals_enabled(enabled="false") is False  # type: ignore[arg-type] # a truthy non-bool is the point
+        assert periodicals_enabled(enabled=1) is False  # type: ignore[arg-type] # a truthy non-bool is the point
