@@ -1133,9 +1133,25 @@ class BibliographicData(BaseMutableData):
         #
         # This runs only on the rare import that actually moves the cover, so
         # the usual import still takes no lock at all.
-        db.query(Periodical).filter(
-            Periodical.id == periodical.id
-        ).with_for_update().populate_existing().one()
+        #
+        # `key_share=True` asks for FOR NO KEY UPDATE rather than FOR UPDATE,
+        # and the difference is the one between working and deadlocking. The
+        # issue's `periodical_id` has already been written by this point, and
+        # a foreign key makes Postgres hold FOR KEY SHARE on the magazine
+        # until the transaction ends. Two issues can hold that at once, since
+        # it does not conflict with itself -- but it does conflict with FOR
+        # UPDATE, so each task would end up waiting for the other's foreign
+        # key lock and Postgres would kill one of them. The task does not
+        # retry a deadlock, so that issue would simply be lost.
+        #
+        # FOR NO KEY UPDATE is compatible with FOR KEY SHARE and still
+        # conflicts with itself, so two issues moving the cover are kept apart
+        # while two issues merely being written are not. It is also the lock
+        # the UPDATE below would take on its own; asking for it early changes
+        # when we take it, not what we take.
+        db.query(Periodical).filter(Periodical.id == periodical.id).with_for_update(
+            key_share=True
+        ).populate_existing().one()
 
         cover_id = self._newest_issue_cover(db, periodical)
         if cover_id is not None and periodical.cover_id != cover_id:
@@ -1145,6 +1161,16 @@ class BibliographicData(BaseMutableData):
     def _newest_issue_cover(db: Session, periodical: Periodical) -> int | None:
         """Find the cover of the periodical's most recent issue that has one.
 
+        Only real issues are considered. When an issue has more than one
+        source, a combined edition is built from them and carries the same
+        magazine, volume and position as the issue it stands for, so it ties
+        with its own sources on every part of the ordering and wins on id for
+        being newer. That would be harmless if it were only a duplicate, but
+        it is also written later than this runs: the combined edition is
+        rebuilt after the magazine is refreshed, so when a feed replaces an
+        issue's cover this query would read the old one off the combined row
+        and leave it on the magazine, with nothing coming back to correct it.
+
         :param db: Database session.
         :param periodical: The periodical whose issues are searched.
         :return: The resource id of the winning cover, or None if no issue of
@@ -1152,6 +1178,7 @@ class BibliographicData(BaseMutableData):
         """
         cover_id: int | None = (
             db.query(Edition.cover_id)
+            .join(DataSource, Edition.data_source_id == DataSource.id)
             .outerjoin(
                 PeriodicalVolume,
                 Edition.periodical_volume_id == PeriodicalVolume.id,
@@ -1159,6 +1186,7 @@ class BibliographicData(BaseMutableData):
             .filter(
                 Edition.periodical_id == periodical.id,
                 Edition.cover_id.isnot(None),
+                DataSource.name != DataSourceConstants.PRESENTATION_EDITION,
             )
             .order_by(
                 nullslast(desc(Edition.published)),
