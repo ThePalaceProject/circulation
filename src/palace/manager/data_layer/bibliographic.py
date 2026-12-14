@@ -582,15 +582,9 @@ class BibliographicData(BaseMutableData):
 
         # Written through `set_periodical` rather than onto the three foreign
         # key columns, so that `edition.periodical` is right straight away.
-        # Assigning the columns alone leaves a relationship that has already
-        # been loaded pointing at the old magazine until the session is
-        # expired, and `Work.periodical` reads it through that relationship --
-        # which is the stale answer this method exists to prevent.
-        #
-        # `set_periodical` also refuses a volume belonging to a different
-        # periodical. That pair cannot be built here, since the three values
-        # are merged as a unit from a single source, so the check is there to
-        # catch an extractor that has gone wrong rather than to be relied on.
+        # Assigning the columns alone leaves an already-loaded relationship
+        # pointing at the old magazine until the session is expired, and
+        # `Work.periodical` reads it through that relationship.
         periodical_id, volume_id, issue_position = new
         edition.set_periodical(
             db.get(Periodical, periodical_id) if periodical_id is not None else None,
@@ -1012,18 +1006,12 @@ class BibliographicData(BaseMutableData):
                     or periodical.serial_type is None
                 )
             ):
-                # A kind the feed actually named beats one we inferred from
-                # the schema:Periodical key, whichever arrived first.
-                #
-                # PERIODICAL is the exception. A feed that sends it has named
-                # a kind, but the kind it named is "some sort of serial",
-                # which is what we store when we know the least. Letting it
-                # win would lose a magazine or a journal we already knew
-                # about -- and because the row is shared, one ISSN coming
-                # from a distributor that says `magazine` and another that
-                # says `periodical` would flip the stored kind back and forth
-                # with every issue either of them sends. So it fills an empty
-                # kind and never replaces one.
+                # A kind the feed named beats one inferred from the
+                # schema:Periodical key, whichever arrived first. PERIODICAL
+                # is the exception: it means "some sort of serial", so it
+                # fills an empty kind but never replaces a magazine or a
+                # journal we already know, which would otherwise flip back and
+                # forth between two sources that disagree.
                 periodical.serial_type = data.serial_type
 
             # A magazine is first created from whichever issue arrives first,
@@ -1044,22 +1032,12 @@ class BibliographicData(BaseMutableData):
 
         volume = None
         if data.volume_label:
-            # A volume is named once within its periodical: the unique
-            # constraint on (periodical_id, label) refuses the second insert,
-            # so two issues of one volume arriving at the same moment do not
-            # each create a row. The second one picks up the row the first
-            # made.
-            #
-            # `interchangeable` is insurance against that constraint not
-            # holding. It costs nothing while it does: there can be no
-            # duplicate, so there is never a second row to choose between.
-            # If one ever did get in, the default would be to raise, and
-            # raising here is worse than it sounds -- the import that fails
-            # would not be the one that made the duplicate, but every later
-            # issue of that volume, for good, because each looks the volume
-            # up by the same pair and finds two rows. Taking either row
-            # leaves the volume split across two records, which is wrong on
-            # screen but comes right once they are merged.
+            # The unique constraint on (periodical_id, label) means two issues
+            # of one volume cannot each create a row. `interchangeable` is
+            # insurance behind it, and costs nothing while it holds: if a
+            # duplicate ever did get in, the default would raise for every
+            # later issue of that volume rather than only the import that
+            # made it.
             volume, _ = get_one_or_create(
                 db,
                 PeriodicalVolume,
@@ -1113,42 +1091,16 @@ class BibliographicData(BaseMutableData):
         if cover_id is None or periodical.cover_id == cover_id:
             return
 
-        # The cover is about to move, so from here the answer has to be right.
+        # Another issue of this magazine can commit between the read above and
+        # the write below, so take the row and read again. `populate_existing`
+        # is what makes the wait worth anything: it refreshes the row, so the
+        # second read sees what the other task committed.
         #
-        # Each issue is imported by its own task, in its own transaction, and
-        # the lock those tasks take is keyed on the issue, not the magazine.
-        # So two of them can be part-way through at once, and neither can see
-        # the other's issue yet. Both would work out a winner from what they
-        # can see, and whichever writes second would win -- which is the
-        # November issue overwriting December's cover about half the time.
-        # Nothing puts it right afterwards: an unchanged issue is skipped on
-        # re-import, so for a magazine that has stopped publishing the wrong
-        # cover is permanent.
-        #
-        # Taking the magazine's row now makes any other issue of it wait, and
-        # makes us wait for one already in flight. `populate_existing` is what
-        # makes the wait worth anything: it refreshes the row we are holding,
-        # so the second look sees what the other task committed rather than
-        # the copy we loaded before it did.
-        #
-        # This runs only on the rare import that actually moves the cover, so
-        # the usual import still takes no lock at all.
-        #
-        # `key_share=True` asks for FOR NO KEY UPDATE rather than FOR UPDATE,
-        # and the difference is the one between working and deadlocking. The
-        # issue's `periodical_id` has already been written by this point, and
-        # a foreign key makes Postgres hold FOR KEY SHARE on the magazine
-        # until the transaction ends. Two issues can hold that at once, since
-        # it does not conflict with itself -- but it does conflict with FOR
-        # UPDATE, so each task would end up waiting for the other's foreign
-        # key lock and Postgres would kill one of them. The task does not
-        # retry a deadlock, so that issue would simply be lost.
-        #
-        # FOR NO KEY UPDATE is compatible with FOR KEY SHARE and still
-        # conflicts with itself, so two issues moving the cover are kept apart
-        # while two issues merely being written are not. It is also the lock
-        # the UPDATE below would take on its own; asking for it early changes
-        # when we take it, not what we take.
+        # The lock must be FOR NO KEY UPDATE. The issue's `periodical_id` is
+        # already written, and the foreign key behind it holds FOR KEY SHARE
+        # on this row until the transaction ends; FOR UPDATE conflicts with
+        # that, so two issues would deadlock. This is also the lock the UPDATE
+        # takes on its own.
         db.query(Periodical).filter(Periodical.id == periodical.id).with_for_update(
             key_share=True
         ).populate_existing().one()
@@ -1161,15 +1113,10 @@ class BibliographicData(BaseMutableData):
     def _newest_issue_cover(db: Session, periodical: Periodical) -> int | None:
         """Find the cover of the periodical's most recent issue that has one.
 
-        Only real issues are considered. When an issue has more than one
-        source, a combined edition is built from them and carries the same
-        magazine, volume and position as the issue it stands for, so it ties
-        with its own sources on every part of the ordering and wins on id for
-        being newer. That would be harmless if it were only a duplicate, but
-        it is also written later than this runs: the combined edition is
-        rebuilt after the magazine is refreshed, so when a feed replaces an
-        issue's cover this query would read the old one off the combined row
-        and leave it on the magazine, with nothing coming back to correct it.
+        Only real issues count. A combined edition carries the same magazine,
+        volume and position as the issue it stands for, and is rebuilt after
+        this runs, so counting it would hand back the cover a feed has just
+        replaced.
 
         :param db: Database session.
         :param periodical: The periodical whose issues are searched.
