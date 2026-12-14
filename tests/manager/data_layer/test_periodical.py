@@ -14,6 +14,7 @@ class TestPeriodicalData:
         # Every field is optional, so an empty PeriodicalData is valid.
         data = PeriodicalData()
         assert data.serial_type is None
+        assert data.serial_type_guessed is False
         assert data.identifier is None
         assert data.title is None
         assert data.sort_title is None
@@ -22,11 +23,13 @@ class TestPeriodicalData:
         assert data.volume_label is None
         assert data.volume_position is None
         assert data.issue_position is None
+        assert data.issue_position_from_date is False
 
     def test_constructor(self) -> None:
         identifier = IdentifierData(type=Identifier.ISSN, identifier="0017-789X")
         data = PeriodicalData(
             serial_type=SerialType.MAGAZINE,
+            serial_type_guessed=True,
             identifier=identifier,
             title="Harper's Magazine",
             sort_title="Harper's Magazine",
@@ -35,8 +38,10 @@ class TestPeriodicalData:
             volume_label="Volume 350",
             volume_position=350,
             issue_position=3,
+            issue_position_from_date=True,
         )
         assert data.serial_type is SerialType.MAGAZINE
+        assert data.serial_type_guessed is True
         assert data.identifier == identifier
         assert data.title == "Harper's Magazine"
         assert data.sort_title == "Harper's Magazine"
@@ -45,6 +50,7 @@ class TestPeriodicalData:
         assert data.volume_label == "Volume 350"
         assert data.volume_position == 350
         assert data.issue_position == 3
+        assert data.issue_position_from_date is True
 
     def test_immutable(self) -> None:
         data = PeriodicalData(title="Harper's Magazine")

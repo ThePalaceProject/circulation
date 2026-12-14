@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Generator, Iterable, Sequence
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Final
 from urllib.parse import urljoin
 
 from frozendict import frozendict
@@ -18,6 +19,7 @@ from palace.opds.opds2 import (
     BasePublicationFeed,
     PublicationFeedNoValidation,
 )
+from palace.opds.util import obj_or_tuple_to_tuple
 from palace.util.exceptions import PalaceValueError
 
 from palace.manager.data_layer.bibliographic import BibliographicData
@@ -27,6 +29,7 @@ from palace.manager.data_layer.format import FormatData
 from palace.manager.data_layer.identifier import IdentifierData
 from palace.manager.data_layer.license import LicenseData
 from palace.manager.data_layer.link import LinkData
+from palace.manager.data_layer.periodical import PeriodicalData
 from palace.manager.data_layer.subject import SubjectData
 from palace.manager.integration.license.opds.bearer_token_drm import BearerTokenDrmMixin
 from palace.manager.integration.license.opds.data import FailedPublication
@@ -44,8 +47,16 @@ from palace.manager.sqlalchemy.model.licensing import (
     LicensePoolType,
     RightsStatus,
 )
+from palace.manager.sqlalchemy.model.periodical import SerialType
 from palace.manager.sqlalchemy.model.resource import Hyperlink
 from palace.manager.util import first_or_default
+
+_NUMERIC_VOLUME_RE: Final = re.compile(r"[0-9]+")
+"""A volume label we can sort on, for example "2026" or "12".
+
+This deliberately does not accept digits from other scripts, which look like a
+number here but would sort somewhere nobody expects.
+"""
 
 
 class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
@@ -890,9 +901,15 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         # FIXME: There are no measurements in OPDS 2.0
         measurements: list[Any] = []
 
-        # FIXME: There is no series information in OPDS 2.0
+        # FIXME: `belongsTo` carries a series and the feed model parses it,
+        # but reading it would set a series on books already imported, which
+        # changes how they are grouped and displayed. That needs its own change.
         series = None
         series_position = None
+
+        periodical = self._extract_periodical_data(
+            publication, publisher=publisher, language=languages, published=published
+        )
 
         last_opds_update = publication.metadata.modified
 
@@ -914,10 +931,122 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             measurements=measurements,
             series=series,
             series_position=series_position,
+            periodical=periodical,
             links=links,
             updated_at=last_opds_update,
             duration=duration,
         )
+
+    def _extract_periodical_data(
+        self,
+        publication: opds2.BasePublication,
+        publisher: str | None,
+        language: str | None,
+        published: date | None,
+    ) -> PeriodicalData | None:
+        """Read the serial a publication is an issue of out of its ``belongsTo``.
+
+        A serial reference has nowhere to put a publisher or a language, so
+        the issue's own are used. Returns None when the publication is not an
+        issue of a serial, which is the usual answer.
+        """
+        belongs_to = publication.metadata.belongs_to
+        serial = belongs_to.serial
+        if serial is None:
+            return None
+
+        serial_type = belongs_to.serial_type
+        volume_label = belongs_to.volume
+        issue_position = self._issue_position(serial.position, published)
+
+        return PeriodicalData(
+            # The feed models and the database hold the same serial types on
+            # purpose, so convert by value. A kind the database does not know
+            # raises a ValueError, which fails this publication alone.
+            serial_type=(SerialType(serial_type) if serial_type is not None else None),
+            serial_type_guessed=self._serial_type_guessed(belongs_to),
+            identifier=self._extract_serial_identifier(serial),
+            title=str(serial.name),
+            sort_title=serial.sort_as,
+            publisher=publisher,
+            language=language,
+            volume_label=volume_label,
+            # The volume's own `position`, where the feed sends one, is
+            # deliberately not read here. See `_volume_position`.
+            volume_position=self._volume_position(volume_label),
+            issue_position=issue_position,
+            issue_position_from_date=(
+                issue_position is not None and serial.position is None
+            ),
+        )
+
+    def _extract_serial_identifier(
+        self, serial: rwpm.SerialReference
+    ) -> IdentifierData | None:
+        """Read the serial's own identifier, normally its ISSN.
+
+        This identifies the magazine, not the issue. One we cannot read is
+        logged and left out rather than failing the issue.
+        """
+        if serial.identifier is None:
+            return None
+        try:
+            return IdentifierData.parse_urn(serial.identifier)
+        except ValueError:
+            self.log.warning(
+                f"Could not read {serial.identifier!r}, the identifier of the "
+                f"serial {str(serial.name)!r}. Importing the issue without it."
+            )
+            return None
+
+    @staticmethod
+    def _serial_type_guessed(belongs_to: rwpm.BelongsTo) -> bool:
+        """Did we have to guess what kind of serial this is?
+
+        The ``schema:Periodical`` key is read as a magazine, because
+        schema.org has one name for magazines, journals and newspapers alike.
+        A feed may send it next to a key that does name the kind, and then the
+        more specific key wins and nothing was guessed, so this asks where the
+        serial we used came from rather than whether the key was present.
+        """
+        from_schema_key = len(obj_or_tuple_to_tuple(belongs_to.schema_periodical))
+        return from_schema_key > 0 and len(belongs_to.serials) == from_schema_key
+
+    @staticmethod
+    def _issue_position(
+        provider_position: int | float | None, published: date | None
+    ) -> int | float | None:
+        """Work out where an issue sorts within its volume. Lower comes first.
+
+        A feed that numbers its issues is taken at its word. One that only
+        dates them gets a number built from the date, so 1 November 2026
+        becomes 20261101 and later issues sort later. The two scales are not
+        comparable, so ``PeriodicalData.issue_position_from_date`` records
+        which of the two this is.
+        """
+        if provider_position is not None:
+            return provider_position
+        if published is not None:
+            return published.year * 10000 + published.month * 100 + published.day
+        return None
+
+    @staticmethod
+    def _volume_position(volume_label: str | None) -> int | None:
+        """Work out where a volume sorts within its serial. Lower comes first.
+
+        Only a label that is purely a number tells us anything about order, so
+        "Winter" gets no position rather than a made-up one. The feed profile
+        rules out the ``position`` a feed may send alongside the label (P-6):
+        read strictly it is where the issue sits inside the volume, feeds use
+        it both ways, and this number reaches an issue's permanent work ID, so
+        an ambiguous one would merge issues that are not the same issue.
+        """
+        if volume_label is None:
+            return None
+        label = volume_label.strip()
+        if _NUMERIC_VOLUME_RE.fullmatch(label):
+            return int(label)
+        return None
 
     @classmethod
     def feed_parse(cls, feed: bytes) -> PublicationFeedNoValidation:
