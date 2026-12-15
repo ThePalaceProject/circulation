@@ -108,8 +108,8 @@ class ViewController(AdminController):
                 roles=roles,
                 admin_js=admin_js,
                 admin_css=admin_css,
-                # Compact separators keep this byte-for-byte what
-                # model_dump_json() used to produce.
+                # Compact separators, matching the format of pydantic's
+                # model_dump_json().
                 feature_flags=json.dumps(feature_flags, separators=(",", ":")),
             )
         )

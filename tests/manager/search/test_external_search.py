@@ -1284,23 +1284,22 @@ class TestSearchPeriodicals:
             [issue], filter=Filter(media=[Edition.PERIODICAL_MEDIUM])
         )
 
+    @pytest.mark.parametrize("enabled", [True, False])
     def test_books_and_audiobooks_are_unaffected(
         self,
         end_to_end_search_fixture: EndToEndSearchFixture,
         services_fixture: ServicesFixture,
         db: DatabaseTransactionFixture,
+        enabled: bool,
     ) -> None:
         # Whatever the flag says, books and audiobooks behave identically.
         fixture = end_to_end_search_fixture
         book, audiobook, _ = self._three_works(fixture, db)
         fixture.populate_search_index()
 
-        for enabled in (False, True):
-            services_fixture.set_sitewide_config_option("periodicals_enabled", enabled)
-            fixture.expect_results([book], filter=Filter(media=[Edition.BOOK_MEDIUM]))
-            fixture.expect_results(
-                [audiobook], filter=Filter(media=[Edition.AUDIO_MEDIUM])
-            )
+        services_fixture.set_sitewide_config_option("periodicals_enabled", enabled)
+        fixture.expect_results([book], filter=Filter(media=[Edition.BOOK_MEDIUM]))
+        fixture.expect_results([audiobook], filter=Filter(media=[Edition.AUDIO_MEDIUM]))
 
     def test_custom_list_query_cannot_reach_periodicals(
         self,

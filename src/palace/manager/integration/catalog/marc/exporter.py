@@ -374,11 +374,7 @@ class MarcExporter(
             # and turning the setting on does not touch an issue that was
             # imported while it was off. Such a library needs its MARC export
             # reset once, which README.md describes.
-            query = query.where(
-                ~Work.presentation_edition.has(
-                    Edition.medium == Edition.PERIODICAL_MEDIUM
-                )
-            )
+            query = query.where(~Work.is_periodical())
 
         if last_updated:
             query = query.where(Work.last_update_time > last_updated)

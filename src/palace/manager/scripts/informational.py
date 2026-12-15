@@ -545,11 +545,7 @@ class WhereAreMyBooksScript(CollectionInputScript):
         # works, and nothing says why.
         hidden_periodicals = 0
         if not periodicals_enabled():
-            hidden_periodicals = ready.filter(
-                Work.presentation_edition.has(
-                    Edition.medium == Edition.PERIODICAL_MEDIUM
-                )
-            ).count()
+            hidden_periodicals = ready.filter(Work.is_periodical()).count()
             if hidden_periodicals > 0:
                 self.out(
                     " %d presentation-ready periodicals are excluded from the expected search count.",

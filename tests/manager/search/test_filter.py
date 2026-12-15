@@ -1223,7 +1223,7 @@ class TestFilter:
         # We only want to show works that are presentation ready. Periodicals
         # are off by default, so they are taken out of every search as well.
         #
-        # Note the lower-cased medium: the index analyses that field, and a
+        # Note the lower-cased medium: the index analyzes that field, and a
         # clause naming "Periodical" would quietly match nothing at all,
         # leaving the setting with no effect.
         base = Filter.universal_base_filter(self._mock_chain)

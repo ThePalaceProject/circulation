@@ -566,6 +566,8 @@ class Filter:
         # thing every search passes through. SuppressedWorkFilter overrides it
         # without calling us, and a search with no Filter at all skips it
         # entirely. Query.build() applies this method to both.
+        # Work.is_periodical() says the same thing in SQL, for the queries that
+        # read the database instead of searching. Keep the two in step.
         if not periodicals_enabled():
             base_filter = _chain_filters(
                 base_filter,
