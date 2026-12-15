@@ -524,13 +524,13 @@ class TestMakeValuesEvaluator:
             pytest.param("has('')", id="has-empty"),
             pytest.param("has('not a key')", id="has-spaces"),
             pytest.param("has('PL-grade')", id="has-hyphen"),
-            pytest.param("has('PL\n')", id="has-trailing-newline"),
+            pytest.param(r"has('PL\n')", id="has-trailing-newline"),
             pytest.param("has(1)", id="has-int"),
             pytest.param("has(None)", id="has-none"),
             pytest.param("get('')", id="get-empty"),
             pytest.param("get('not a key')", id="get-spaces"),
             pytest.param("get('PL-grade')", id="get-hyphen"),
-            pytest.param("get('PL\n')", id="get-trailing-newline"),
+            pytest.param(r"get('PL\n')", id="get-trailing-newline"),
             pytest.param("get(1)", id="get-int"),
             pytest.param("get(None)", id="get-none"),
         ],
@@ -541,14 +541,14 @@ class TestMakeValuesEvaluator:
         with pytest.raises(RuleEvaluationError):
             evaluate_rule_expression_strict_bool(expr, values, evaluator)
 
-    def test_a_key_is_accepted_exactly_when_a_placeholder_would_be(self) -> None:
+    @pytest.mark.parametrize("key", ["PL", "fines", "patron_type", "a1_B2"])
+    def test_a_key_is_accepted_exactly_when_a_placeholder_would_be(
+        self, key: str
+    ) -> None:
         # _KEY_RE and _PLACEHOLDER_RE share one character class, so the two
         # cannot drift apart.
-        for key in ("PL", "fines", "patron_type", "a1_B2"):
-            assert _KEY_RE.fullmatch(key)
-            assert compile_rule_expression("{" + key + "}").var_map == {
-                key: f"__v_{key}"
-            }
+        assert _KEY_RE.fullmatch(key)
+        assert compile_rule_expression("{" + key + "}").var_map == {key: f"__v_{key}"}
 
     def test_the_rejected_key_is_reported_at_admin_save(self) -> None:
         values: dict[str, Any] = {}
@@ -557,12 +557,29 @@ class TestMakeValuesEvaluator:
             validate_rule_expression("has('PL-grade')", values, evaluator)
         assert "PL-grade" in str(exc_info.value.message)
 
-    def test_check_lookup_key_raises_palace_value_error(self) -> None:
-        # The functions are bound over the values dict, so reach them the way
-        # the evaluator does.
+    @pytest.mark.parametrize("function_name", ["has", "get"])
+    @pytest.mark.parametrize(
+        "key",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("not a key", id="spaces"),
+            pytest.param("PL-grade", id="hyphen"),
+            pytest.param("PL\n", id="trailing-newline"),
+            pytest.param("\nPL", id="leading-newline"),
+            pytest.param(1, id="int"),
+            pytest.param(None, id="none"),
+            pytest.param(["PL"], id="list"),
+        ],
+    )
+    def test_check_lookup_key_raises_palace_value_error(
+        self, function_name: str, key: Any
+    ) -> None:
+        # Reach the functions directly, the way the evaluator does.  The
+        # trailing-newline case is why the check uses fullmatch: `$` would
+        # match before it and let the key through.
         evaluator = make_values_evaluator({})
         with pytest.raises(PalaceValueError):
-            evaluator.functions["has"]("PL-grade")
+            evaluator.functions[function_name](key)
 
     def test_a_non_bool_result_still_errors_rather_than_blocking(self) -> None:
         # get() can return anything, so a rule can end up non-boolean.  The
@@ -622,15 +639,21 @@ class TestMakeValuesEvaluator:
         )
         assert result is blocked
 
-    def test_target_rule_without_indexing_blocks_every_grade(self) -> None:
+    @pytest.mark.parametrize(
+        "grade",
+        [
+            pytest.param("Grade01", id="grade-the-rule-means-to-block"),
+            pytest.param("Grade07", id="grade-the-rule-means-to-allow"),
+        ],
+    )
+    def test_target_rule_without_indexing_blocks_every_grade(self, grade: str) -> None:
         # Why the target rule indexes the value.  Comparing the list itself to
         # a grade string is never equal, so `not in` is always True and the
         # rule blocks upper grades too.  This is the shape to avoid.
         unindexed = f"has('PL') and get('PL') not in {list(self._UPPER_GRADES)!r}"
-        for grade in ("Grade01", "Grade07"):
-            values = {"PL": [grade]}
-            evaluator = make_values_evaluator(values)
-            assert evaluate_rule_expression_strict_bool(unindexed, values, evaluator)
+        values = {"PL": [grade]}
+        evaluator = make_values_evaluator(values)
+        assert evaluate_rule_expression_strict_bool(unindexed, values, evaluator)
 
     @pytest.mark.parametrize(
         "values",
