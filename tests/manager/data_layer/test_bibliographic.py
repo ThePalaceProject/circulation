@@ -1880,7 +1880,7 @@ class TestBibliographicData:
         [periodical] = db.session.query(Periodical).all()
         assert periodical.data_source.name == _FEED_SOURCE
 
-    def test_apply_keeps_untitled_sources_apart(
+    def test_apply_keeps_unidentified_sources_apart(
         self, db: DatabaseTransactionFixture
     ) -> None:
         # Two magazines with the same name and no identifier stay separate,
@@ -1903,12 +1903,28 @@ class TestBibliographicData:
 
         first, second = db.session.query(Periodical).order_by(Periodical.id).all()
         assert first != second
-        # The leading article is moved to the end, the same way an edition's
-        # sort title is built, so "The Example Review" and "Example Review,
-        # The" from one source are one magazine rather than two.
+        assert first.data_source.name == DataSource.GUTENBERG
+        assert second.data_source.name == DataSource.OVERDRIVE
         assert first.sort_title == "Example Review, The"
         assert second.sort_title == "Example Review, The"
-        assert first.data_source.name != second.data_source.name
+
+        # The leading article is moved to the end, the same way an edition's
+        # sort title is built, so one source that sends both "The Example
+        # Review" and "Example Review, The" gets one magazine, not two.
+        edition = db.edition(data_source_name=DataSource.GUTENBERG)
+        BibliographicData(
+            data_source_name=DataSource.GUTENBERG,
+            primary_identifier_data=IdentifierData.from_identifier(
+                edition.primary_identifier
+            ),
+            periodical=PeriodicalData(
+                serial_type=SerialType.MAGAZINE, title="Example Review, The"
+            ),
+        ).apply(db.session, edition, None)
+        db.session.flush()
+
+        assert edition.periodical_id == first.id
+        assert db.session.query(Periodical).count() == 2
 
     def test_apply_is_idempotent(
         self,

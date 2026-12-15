@@ -103,8 +103,9 @@ class BibliographicData(BaseMutableData):
     """The serial this is an issue of, as the source described it.
 
     This is the unresolved side of the periodical fields: what a feed said,
-    before anything has been looked up or created. An importer reads it and
-    fills in the three fields below. The fields below are the resolved side,
+    before anything has been looked up or created. ``apply`` reads it, finds
+    or creates the serial's rows, and writes their ids onto the edition it is
+    applying. The fields below are the resolved side,
     database ids that are copied from edition to edition when source editions
     are merged into a presentation edition, and nothing fills them in from a
     feed.
@@ -1068,14 +1069,12 @@ class BibliographicData(BaseMutableData):
     ) -> None:
         """Show the periodical the cover of its most recent issue.
 
-        Issues are ordered by the date they came out, then by where they sit in
-        their volume, then by id so that the answer never flaps between two
-        issues we cannot tell apart. An issue with no date sorts behind one
-        that has a date.
+        ``_newest_issue_cover`` picks the winning issue; this decides whether
+        the periodical's row needs the write.
 
         The periodical's row is shared by every issue in an import, so it is
         only written when the cover actually moves. Re-importing an old issue
-        emits no update at all, which keeps workers from queueing up behind
+        emits no update at all, which keeps workers from queuing up behind
         each other on the one row.
 
         :param db: Database session.
@@ -1112,6 +1111,11 @@ class BibliographicData(BaseMutableData):
     @staticmethod
     def _newest_issue_cover(db: Session, periodical: Periodical) -> int | None:
         """Find the cover of the periodical's most recent issue that has one.
+
+        Issues are ordered by the date they came out, then by the position of
+        the volume they belong to, then by their own position within it, then
+        by id so that the answer never flaps between two issues we cannot tell
+        apart. At every level a missing value sorts behind one that is there.
 
         Only real issues count. A combined edition carries the same magazine,
         volume and position as the issue it stands for, and is rebuilt after
