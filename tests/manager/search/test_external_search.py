@@ -1313,9 +1313,7 @@ class TestSearchPeriodicals:
         # The WorkList that stands for a library's whole collection restricts
         # itself to Edition.FULFILLABLE_MEDIA. Periodical issues are in that
         # list, so what a patron gets at the top of the catalog is left to the
-        # setting alone. While the setting was the only thing keeping them out
-        # and the list was the other, turning it on showed issues under the
-        # Periodicals entry point but not here.
+        # setting alone.
         fixture = end_to_end_search_fixture
         book, audiobook, issue = self._three_works(fixture, db)
         fixture.populate_search_index()
@@ -1326,9 +1324,7 @@ class TestSearchPeriodicals:
         assert isinstance(worklist, TopLevelWorkList)
         assert Edition.PERIODICAL_MEDIUM in worklist.media
 
-        # The book and the audiobook come back either way. They are what this
-        # list meant before periodicals were added to it, and the setting has
-        # nothing to say about them.
+        # The book and the audiobook come back whatever the setting says.
         expect = [book, audiobook, issue] if enabled else [book, audiobook]
         fixture.expect_results(
             expect,

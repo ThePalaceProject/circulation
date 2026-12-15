@@ -99,20 +99,16 @@ class EditionConstants:
         COURSEWARE_MEDIUM,
     )
 
-    # The media a patron can be offered. It is read in one place: the
-    # media restriction on the WorkList that stands for a library's whole
-    # collection.
+    # The media a patron can be offered, and the media restriction on the
+    # WorkList that stands for a library's whole collection, its one reader.
     #
-    # A medium in this list is one the circulation manager will offer. It
-    # does not promise that an app can open it. Before turning periodicals
-    # on for a library, check that the clients its patrons use can read an
-    # issue.
-    #
-    # Periodical issues are in the list whatever the periodicals setting
-    # says. That WorkList is searched, never queried against the database,
-    # and while the setting is off Filter.universal_base_filter takes
-    # periodicals out of every search. So the setting still decides whether
-    # patrons see them, and this list does not need to ask a second time.
+    # Periodical issues are here whatever PALACE_PERIODICALS_ENABLED says.
+    # That WorkList is searched, never queried against the database, and
+    # Filter.universal_base_filter takes periodicals out of every search while
+    # the setting is off. The setting is sitewide, so turning it on puts
+    # issues into every library's top-level search at once, whether or not a
+    # library offers the Periodicals entry point and whether or not the
+    # clients its patrons use can open an issue.
     FULFILLABLE_MEDIA = (BOOK_MEDIUM, PERIODICAL_MEDIUM, AUDIO_MEDIUM)
 
     medium_to_additional_type = {

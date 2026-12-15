@@ -81,7 +81,7 @@ class WorkList:
             return top_level_lanes[0]
 
         # This WorkList contains every title available to this library
-        # in one of the media supported by the default client.
+        # in one of Edition.FULFILLABLE_MEDIA.
         wl = TopLevelWorkList()
 
         wl.initialize(
