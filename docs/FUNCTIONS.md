@@ -10,7 +10,7 @@ evaluate the expression. The error shows up in the two places that do evaluate
 it: the Admin UI's rule validation **rejects** the rule and names the allowed
 functions, and at authentication time the rule **fails open** (it is logged and
 skipped, and the patron is not blocked by it). See
-[Where rule errors show up](#where-rule-errors-show-up).
+[Where rule errors show up](#notes).
 
 ---
 
@@ -110,7 +110,7 @@ this causes the rule to **fail open**.
 ```python
 # Block patrons whose grade-level field is not one of the listed grades.
 # A field the Palace Manager does not know by name arrives as a list,
-# hence the [0] — see "Unrecognised SIP2 fields arrive as lists" below.
+# hence the [0] — see "Some fields arrive as lists" below.
 has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
 # Treat a missing field as a known value
@@ -260,7 +260,7 @@ has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', '
 value arrives as a **list**: `['Grade03']`, not `'Grade03'`. A list never equals
 a grade string, so without the `[0]` the `not in` test is always true and the
 rule blocks every patron who has the field. Read
-[Unrecognised SIP2 fields arrive as lists](#notes) before writing a rule
+[Some fields arrive as lists](#notes) before writing a rule
 against a field that is not in the list the validation screen shows as a plain
 string.
 
@@ -287,7 +287,7 @@ fails exactly like a bare `{PL}`. Write the name plain: `has('PL')`.
   ```
 
 - **Placeholder syntax** — field values from the remote patron_information
-  call are referenced as `{field_name}`, plus the normalised `{fines}` key
+  call are referenced as `{field_name}`, plus the normalized `{fines}` key
   (a `float` derived from `fee_amount`).
 - **Which fields exist varies from patron to patron** — the fields a
   `patron_information` response carries are not fixed. A field that is present
@@ -304,12 +304,12 @@ fails exactly like a bare `{PL}`. Write the name plain: `has('PL')`.
   every patron — see
   [the worked example](#worked-example--a-field-that-is-only-sent-for-some-patrons)
   above.
-- **Unrecognised SIP2 fields arrive as lists** — the Palace Manager knows a
-  set of SIP2 field codes by name (`AA`, `BV`, the Georgia `PA`/`PC`/`PI`/`PB`
-  extensions, the Polaris ones, and so on) and gives each a plain value. Any
-  *other* code — an extension this codebase does not list, such as `PL` — is
-  stored under its two-letter code with its value in a **list**, because SIP2
-  allows a field to repeat.
+- **Some fields arrive as lists** — SIP2 allows a field to repeat, so not
+  every value is a plain string. A SIP2 code the Palace Manager does not parse
+  by name (such as `PL` or `PB`) is stored under its two-letter code with its
+  value in a **list**. A few fields it does parse by name repeat as well, among
+  them `screen_message` and the item lists, and those are lists too. Do not
+  assume a field is a plain string because it is a documented SIP2 code.
 
   So `{PL}` and `get('PL')` give `['Grade03']`, not `'Grade03'`. A list never
   equals a string, which makes comparisons quietly do the opposite of what they

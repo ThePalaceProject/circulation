@@ -615,8 +615,8 @@ class TestMakeValuesEvaluator:
         assert "get" in evaluator.functions
 
     def test_make_evaluator_does_not_offer_has_and_get(self) -> None:
-        # The plain evaluator is unchanged; only make_values_evaluator can
-        # supply functions that read the values.
+        # make_evaluator offers no has/get; only make_values_evaluator
+        # supplies functions that read the values.
         assert "has" not in make_evaluator().functions
         assert "get" not in make_evaluator().functions
 
@@ -670,7 +670,7 @@ class TestMakeValuesEvaluator:
         validate_rule_expression(self._TARGET_RULE, values, evaluator)
 
     def test_a_bare_placeholder_still_raises_without_the_field(self) -> None:
-        # The behaviour has()/get() exists to work around, kept under test so
+        # The behavior has()/get() exists to work around, kept under test so
         # the eager-substitution contract does not change by accident.
         values = {"sipserver_patron_class": "Patron"}
         evaluator = make_values_evaluator(values)
