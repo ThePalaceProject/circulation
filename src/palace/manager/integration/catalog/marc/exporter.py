@@ -365,9 +365,15 @@ class MarcExporter(
             # but this export reads the database directly, so it needs its own
             # gate. A record written here reaches the library's ILS, where a
             # patron can find it and follow its link back to the circulation
-            # manager. Leaving them out is enough: marc_export queues a full
-            # export on every run, so the next one after the setting goes on
-            # picks up the issues that were skipped.
+            # manager.
+            #
+            # Leaving them out does not reach every library on its own. The
+            # next full export after the setting goes on does hold the issues
+            # that were skipped, but a library that takes only the delta files
+            # never sees them: a delta is filtered on Work.last_update_time,
+            # and turning the setting on does not touch an issue that was
+            # imported while it was off. Such a library needs its MARC export
+            # reset once, which README.md describes.
             query = query.where(
                 ~Work.presentation_edition.has(
                     Edition.medium == Edition.PERIODICAL_MEDIUM

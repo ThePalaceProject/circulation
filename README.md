@@ -278,6 +278,15 @@ Celery and caching, we recommend that you use a separate database for each purpo
    Auto-updating custom lists are refreshed incrementally, so without it any issue imported while the
    setting was off stays missing from the lists that should hold it, and from any lane built on
    them.
+   MARC export has the same gap and no script for it. The next full export after the setting goes on
+   holds the issues that were skipped, but a library that takes only the delta files never sees them,
+   because a delta covers works that changed since that library's last export and turning the setting
+   on does not change them. This only matters if periodicals were imported while the setting was off.
+   If they were, reset MARC export for each affected library: open its MARC catalog service in the
+   admin interface and save a real change to its settings, which queues the reset. A save that
+   changes nothing queues nothing, so to keep the settings as they were, change one of them, save,
+   change it back, and save again. The next run then sends that library a full export and a
+   full-content delta.
 - `PALACE_PATRON_WEB_HOSTNAMES`: Only web applications from these hosts can call the endpoints that manage patron
    data, such as loans, holds, and the patron profile. This can be a single hostname (`http://catalog.library.org`)
    or a pipe-separated list of hostnames (`http://catalog.library.org|https://beta.library.org`). You can also set
