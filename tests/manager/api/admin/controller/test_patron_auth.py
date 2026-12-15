@@ -1511,6 +1511,61 @@ class TestPatronAuth:
         assert response.detail is not None
         assert "unknown_field" in response.detail
 
+    def test_has_guarded_rule_validates_with_the_field_present(
+        self,
+        blocking_rules_fixture: BlockingRulesFixture,
+        monkeypatch: MonkeyPatch,
+    ) -> None:
+        """A rule that guards on has() validates against a test patron who has
+        the field.  Field values here are made up."""
+        monkeypatch.setattr(
+            BlockingRulesFixture.FETCH_PATCH,
+            MagicMock(return_value={"fines": 0.0, "PL": "Grade01"}),
+        )
+        service_id = blocking_rules_fixture.create_integration()
+        response = blocking_rules_fixture.post_validate(
+            service_id,
+            "has('PL') and get('PL') not in ['Grade06', 'Grade07']",
+        )
+        assert isinstance(response, Response)
+        assert response.status_code == 200
+
+    def test_has_guarded_rule_validates_with_the_field_absent(
+        self,
+        blocking_rules_fixture: BlockingRulesFixture,
+        monkeypatch: MonkeyPatch,
+    ) -> None:
+        """The same rule validates even when the test patron has no such field,
+        which a bare {PL} placeholder would not."""
+        monkeypatch.setattr(
+            BlockingRulesFixture.FETCH_PATCH,
+            MagicMock(return_value={"fines": 0.0}),
+        )
+        service_id = blocking_rules_fixture.create_integration()
+        response = blocking_rules_fixture.post_validate(
+            service_id,
+            "has('PL') and get('PL') not in ['Grade06', 'Grade07']",
+        )
+        assert isinstance(response, Response)
+        assert response.status_code == 200
+
+    def test_rule_with_a_bad_lookup_key_returns_error(
+        self,
+        blocking_rules_fixture: BlockingRulesFixture,
+        monkeypatch: MonkeyPatch,
+    ) -> None:
+        """has() only takes something that could be a field name."""
+        monkeypatch.setattr(
+            BlockingRulesFixture.FETCH_PATCH,
+            MagicMock(return_value={"fines": 0.0}),
+        )
+        service_id = blocking_rules_fixture.create_integration()
+        response = blocking_rules_fixture.post_validate(service_id, "has('PL-grade')")
+        assert isinstance(response, ProblemDetail)
+        assert response.uri == INVALID_CONFIGURATION_OPTION.uri
+        assert response.detail is not None
+        assert "PL-grade" in response.detail
+
     def test_sip2_connection_error_propagates(
         self,
         blocking_rules_fixture: BlockingRulesFixture,

@@ -208,6 +208,62 @@ class TestCheckPatronBlockingRulesWithEvaluator:
         check_patron_blocking_rules_with_evaluator(rules, {}, log=mock_log)
         assert mock_log.error.called
 
+    # A rule of the shape the Georgia libraries need: the grade-level field is
+    # only sent for some patrons, so the rule has to ask whether it is there
+    # before it compares it.  Field values here are made up.
+    _GRADE_RULE = "has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']"
+
+    def test_has_guarded_rule_blocks_a_lower_grade(self) -> None:
+        rules = [PatronBlockingRule(name="grades-pk-5", rule=self._GRADE_RULE)]
+        values = {"PL": "Grade01", "sipserver_patron_class": "PLAY Card"}
+        result = check_patron_blocking_rules_with_evaluator(rules, values)
+        assert isinstance(result, ProblemDetail)
+        assert result.status_code == 403
+
+    def test_has_guarded_rule_does_not_block_an_upper_grade(self) -> None:
+        rules = [PatronBlockingRule(name="grades-pk-5", rule=self._GRADE_RULE)]
+        values = {"PL": "Grade07", "sipserver_patron_class": "PLAY Card"}
+        assert check_patron_blocking_rules_with_evaluator(rules, values) is None
+
+    def test_has_guarded_rule_is_quiet_without_the_field(self) -> None:
+        """A patron with no grade field is neither blocked nor logged."""
+        rules = [PatronBlockingRule(name="grades-pk-5", rule=self._GRADE_RULE)]
+        values = {"sipserver_patron_class": "Patron"}
+        mock_log = MagicMock()
+        result = check_patron_blocking_rules_with_evaluator(rules, values, log=mock_log)
+        assert result is None
+        assert not mock_log.error.called
+
+    def test_unguarded_rule_logs_an_error_without_the_field(self) -> None:
+        """The noise that has() exists to remove, kept under test."""
+        rules = [
+            PatronBlockingRule(
+                name="grades-pk-5",
+                rule="{PL} not in ['Grade06', 'Grade07', 'Grade08']",
+            )
+        ]
+        mock_log = MagicMock()
+        result = check_patron_blocking_rules_with_evaluator(
+            rules, {"sipserver_patron_class": "Patron"}, log=mock_log
+        )
+        assert result is None
+        assert mock_log.error.called
+
+    def test_get_default_making_a_non_bool_is_ignored_fail_open(self) -> None:
+        """get() can return anything, so a rule may end up non-boolean."""
+        rules = [PatronBlockingRule(name="grade", rule="get('PL', 'Grade12')")]
+        mock_log = MagicMock()
+        result = check_patron_blocking_rules_with_evaluator(rules, {}, log=mock_log)
+        assert result is None
+        assert mock_log.error.called
+
+    def test_bad_key_is_ignored_fail_open(self) -> None:
+        rules = [PatronBlockingRule(name="grade", rule="has('PL-grade')")]
+        mock_log = MagicMock()
+        result = check_patron_blocking_rules_with_evaluator(rules, {}, log=mock_log)
+        assert result is None
+        assert mock_log.error.called
+
 
 class TestBuildRuntimeValuesFromPatron:
     """Tests for :func:`~palace.manager.api.authentication.patron_blocking_rules.patron_blocking.build_runtime_values_from_patron`."""

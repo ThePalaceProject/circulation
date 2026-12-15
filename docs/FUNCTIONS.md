@@ -64,6 +64,101 @@ age_in_years({polaris_patron_birthdate}) >= 65
 
 ---
 
+## `get`
+
+Reads a field by name and returns its value, or a default when the field is
+not there. Unlike a `{field_name}` placeholder, the field name is written as
+a plain string, so the rule does not fail when the field is missing. Use it
+with [`has`](#has) for fields that the remote `patron_information` call only
+sends for some patrons.
+
+### Signature
+
+```text
+get(key, default=None) -> Any
+```
+
+### Parameters
+
+| Parameter | Type  | Required |
+|-----------|-------|----------|
+| `key`     | `str` | Yes      |
+| `default` | `Any` | No       |
+
+- **`key`** — The field name, without braces, as a quoted string (e.g.
+  `get('PL')`). It may hold only letters, digits and underscores — the same
+  characters a `{placeholder}` may hold. Anything else raises a `ValueError`
+  and causes the rule to **fail open**.
+- **`default`** — What to return when the field is not there. Defaults to
+  `None`.
+
+### Returns
+
+The field's value, or `default` when the field is not there.
+
+### Raises
+
+`ValueError` — If `key` is not a string that could be a field name. At runtime
+this causes the rule to **fail open**.
+
+### Examples
+
+```python
+# Block PLAY Card holders below grade 6, where the grade field is only sent
+# for PLAY Card holders
+has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
+
+# Treat a missing field as a known value
+get('PL', 'Grade12') == 'Grade12'
+```
+
+A rule must still end in a `True` or `False`. `get` can return anything, so
+`get('PL', 'Grade12')` on its own is not a rule — compare its result to
+something.
+
+---
+
+## `has`
+
+Reports whether a field was sent for this patron. The field name is written as
+a plain string, so asking about a field that is not there is safe.
+
+### Signature
+
+```text
+has(key) -> bool
+```
+
+### Parameters
+
+| Parameter | Type  | Required |
+|-----------|-------|----------|
+| `key`     | `str` | Yes      |
+
+- **`key`** — The field name, without braces, as a quoted string (e.g.
+  `has('PL')`). The same character rules as [`get`](#get) apply.
+
+### Returns
+
+`bool` — `True` if the field was sent for this patron, `False` if not.
+
+### Raises
+
+`ValueError` — If `key` is not a string that could be a field name. At runtime
+this causes the rule to **fail open**.
+
+### Examples
+
+```python
+# Block only patrons who have a grade-level field below grade 6
+has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']
+
+# Block patrons for whom the ILS sent no expiry date at all
+not has('expire_date')
+```
+
+---
+
 ## `int`
 
 Converts a value to a Python `int`. Useful when the remote
@@ -138,3 +233,11 @@ int({expire_year}) < 2025
   call are referenced as `{field_name}`. All fields returned by the
   `patron_information` command are available, plus the normalised `{fines}`
   key (a `float` derived from `fee_amount`).
+- **Fields that are not always sent** — every `{field_name}` in a rule is
+  resolved *before* the rule runs, so a rule that names a field the patron
+  does not have fails open and logs an error, whatever the rest of the rule
+  says. Guards and `and` do not help: `{PL} != 'Grade06' and
+  {sipserver_patron_class} == 'PLAY Card'` still fails for a patron with no
+  `PL` field. For a field the ILS sends only for some patrons, use
+  [`has`](#has) and [`get`](#get), which name the field as a string and so
+  are not resolved in advance.

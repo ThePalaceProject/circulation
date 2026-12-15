@@ -13,13 +13,17 @@ from simpleeval import (
     NameNotDefined,
 )
 
-from palace.util.exceptions import BasePalaceException
+from palace.util.exceptions import BasePalaceException, PalaceValueError
 
 MAX_RULE_LENGTH = 1000
 MAX_MESSAGE_LENGTH = 1000
 
 # Placeholder keys: alphanumeric + underscore, e.g. {patron_type}, {fines}
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+# The same key syntax as a placeholder, but matched against a whole string.
+# Used to check the key passed to the has()/get() rule functions.
+_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 # Variable name prefix used when compiling placeholders to safe identifiers.
 _VAR_PREFIX = "__v_"
@@ -207,6 +211,71 @@ def make_evaluator(
         else dict(DEFAULT_ALLOWED_FUNCTIONS)
     )
     return EvalWithCompoundTypes(functions=functions, names={})
+
+
+def _check_lookup_key(function_name: str, key: Any) -> str:
+    """Check the key given to the ``has()`` or ``get()`` rule function.
+
+    The key must be a string that looks like a placeholder name, so that a rule
+    cannot ask about something that no placeholder could ever name.
+
+    :param function_name: The rule function the key was passed to, used in the
+        error message.
+    :param key: The value the rule passed as the key.
+    :returns: The key, as a string.
+    :raises PalaceValueError: If the key is not a string, or does not look like
+        a placeholder name.
+    """
+    if not isinstance(key, str) or not _KEY_RE.match(key):
+        raise PalaceValueError(
+            f"{function_name}() takes a field name made up of letters, digits "
+            f"and underscores, got {key!r}."
+        )
+    return key
+
+
+def make_values_evaluator(
+    values: Mapping[str, Any],
+    allowed_functions: Mapping[str, Callable[..., Any]] | None = None,
+) -> EvalWithCompoundTypes:
+    """Create an evaluator whose functions can look things up in *values*.
+
+    On top of :data:`DEFAULT_ALLOWED_FUNCTIONS`, rules get two functions that
+    read *values* directly:
+
+    * ``has(key)`` — ``True`` if *key* is present in *values*.
+    * ``get(key, default=None)`` — the value of *key*, or *default* if absent.
+
+    Both take the field name as a plain string literal, e.g. ``has('PL')``.
+    That matters: a ``{PL}`` placeholder is resolved before the rule runs, and
+    a rule that names a placeholder the patron does not have fails before it
+    can test for it.  A string argument is invisible to placeholder
+    resolution, so a rule can guard on a field that is only there for some
+    patrons::
+
+        has('PL') and get('PL') not in ['Grade06', 'Grade07']
+
+    Use this for every evaluator that runs a library's rules, both at
+    authentication time and at admin-save validation time, so that a rule
+    which validates also runs.
+
+    :param values: The placeholder values the rule is evaluated against.  The
+        mapping is read at call time, so later changes to it are visible to
+        the functions.
+    :param allowed_functions: Override the base function whitelist.  Defaults
+        to :data:`DEFAULT_ALLOWED_FUNCTIONS`.  ``has`` and ``get`` are always
+        added on top.
+    :returns: A configured :class:`~simpleeval.EvalWithCompoundTypes`.
+    """
+
+    def _has(key: Any) -> bool:
+        return _check_lookup_key("has", key) in values
+
+    def _get(key: Any, default: Any = None) -> Any:
+        return values.get(_check_lookup_key("get", key), default)
+
+    base = DEFAULT_ALLOWED_FUNCTIONS if allowed_functions is None else allowed_functions
+    return make_evaluator({**base, "has": _has, "get": _get})
 
 
 def validate_message(message: str) -> None:

@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from palace.manager.api.authentication.patron_blocking_rules.rule_engine import (
     RuleEvaluationError,
     evaluate_rule_expression_strict_bool,
-    make_evaluator,
+    make_values_evaluator,
 )
 from palace.manager.api.problem_details import BLOCKED_BY_POLICY
 from palace.manager.util.problem_detail import ProblemDetail
@@ -109,7 +109,7 @@ def check_patron_blocking_rules_with_evaluator(
         (HTTP 403) if the patron should be blocked, or ``None`` if
         authentication should proceed normally.
     """
-    evaluator = make_evaluator()
+    evaluator = make_values_evaluator(values)
 
     for rule in rules:
         try:
