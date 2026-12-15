@@ -19,6 +19,7 @@ from palace.manager.integration.catalog.marc.settings import (
 from palace.manager.service.integration_registry.catalog_services import (
     CatalogServicesRegistry,
 )
+from palace.manager.service.sitewide import periodicals_enabled
 from palace.manager.sqlalchemy.model.collection import Collection
 from palace.manager.sqlalchemy.model.contributor import Contribution
 from palace.manager.sqlalchemy.model.discovery_service_registration import (
@@ -358,6 +359,22 @@ class MarcExporter(
                 raiseload("*"),
             )
         )
+
+        if not periodicals_enabled():
+            # Every other patron-facing surface is gated by the search filter,
+            # but this export reads the database directly, so it needs its own
+            # gate. A record written here reaches the library's ILS, where a
+            # patron can find it and follow its link back to the circulation
+            # manager.
+            #
+            # Leaving them out does not reach every library on its own. The
+            # next full export after the setting goes on does hold the issues
+            # that were skipped, but a library that takes only the delta files
+            # never sees them: a delta is filtered on Work.last_update_time,
+            # and turning the setting on does not touch an issue that was
+            # imported while it was off. Such a library needs its MARC export
+            # reset once, which README.md describes.
+            query = query.where(~Work.is_periodical())
 
         if last_updated:
             query = query.where(Work.last_update_time > last_updated)

@@ -266,6 +266,28 @@ Celery and caching, we recommend that you use a separate database for each purpo
 #### General
 
 - `PALACE_BASE_URL`: The base URL of the application. Used to create absolute links. (optional)
+- `PALACE_PERIODICALS_ENABLED`: Whether periodicals (magazines, journals, newspapers) are shown to
+   patrons. Defaults to `false` (optional). Periodicals are imported and added to the search index whatever this
+   is set to; it decides only whether a feed or a search may return them, and whether the Periodicals
+   entry point is offered. Turning it on therefore takes effect without reindexing anything, but the
+   value is read once when a process starts, so every process has to be restarted for a change to
+   take effect: the web processes, the scripts processes, and the Celery workers.
+   The notes that follow matter only if periodicals were imported while the setting was off.
+   Turning the setting on in an environment before any periodical is imported there avoids both.
+   Auto-updating custom lists are refreshed incrementally, so an issue imported while the setting was
+   off stays missing from the lists that should hold it, and from any lane built on them. Each of
+   those lists has to be rebuilt by hand to recover it.
+   MARC export has the same gap. The next full export after the setting goes on
+   holds the issues that were skipped, but a library that takes only the delta files never sees them,
+   because a delta covers works that changed since that library's last export and turning the setting
+   on does not change them. This only matters if periodicals were imported while the setting was off.
+   If they were, reset MARC export for each affected library: open its MARC catalog service in the
+   admin interface and save a real change to that library's own settings, which queues the reset.
+   Those are the organization code, the web client URL, include summaries and include genres.
+   Changing the update frequency does not queue a reset, because that setting belongs to the service
+   rather than to a library. A save that changes nothing queues nothing either, so to keep the
+   settings as they were, change one of them, save, change it back, and save again. The next run
+   then sends that library a full export and a full-content delta.
 - `PALACE_PATRON_WEB_HOSTNAMES`: Only web applications from these hosts can call the endpoints that manage patron
    data, such as loans, holds, and the patron profile. This can be a single hostname (`http://catalog.library.org`)
    or a pipe-separated list of hostnames (`http://catalog.library.org|https://beta.library.org`). You can also set

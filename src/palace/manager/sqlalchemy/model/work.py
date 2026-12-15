@@ -29,6 +29,7 @@ from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.orm import Mapped, contains_eager, joinedload, relationship
 from sqlalchemy.orm.base import NO_VALUE
 from sqlalchemy.orm.session import Session
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.expression import and_, case, exists, literal_column, select
 from sqlalchemy.sql.functions import func
 
@@ -355,6 +356,17 @@ class Work(Base, LoggerMixin):
             self.language,
             len(self.license_pools),
         )
+
+    @classmethod
+    def is_periodical(cls) -> ColumnElement[Boolean]:
+        """A clause matching works whose presentation edition is a periodical.
+
+        The same rule is written in OpenSearch DSL by
+        :meth:`palace.manager.search.filter.Filter.universal_base_filter`, which
+        keeps periodicals out of every search. Use this one where a query reads
+        the database directly, and keep the two in step.
+        """
+        return cls.presentation_edition.has(Edition.medium == Edition.PERIODICAL_MEDIUM)
 
     @classmethod
     def for_unchecked_subjects(cls, _db):
