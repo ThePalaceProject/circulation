@@ -1511,40 +1511,30 @@ class TestPatronAuth:
         assert response.detail is not None
         assert "unknown_field" in response.detail
 
-    def test_has_guarded_rule_validates_with_the_field_present(
+    @pytest.mark.parametrize(
+        "live_values",
+        [
+            pytest.param({"fines": 0.0, "PL": ["Grade01"]}, id="field-present"),
+            pytest.param({"fines": 0.0}, id="field-absent"),
+        ],
+    )
+    def test_has_guarded_rule_validates(
         self,
         blocking_rules_fixture: BlockingRulesFixture,
         monkeypatch: MonkeyPatch,
+        live_values: dict[str, Any],
     ) -> None:
-        """A rule that guards on has() validates against a test patron who has
-        the field.  Field values here are made up."""
+        """A rule that guards on has() validates whether or not the test patron
+        has the field — a bare {PL} placeholder would not.  Field values here
+        are made up."""
         monkeypatch.setattr(
             BlockingRulesFixture.FETCH_PATCH,
-            MagicMock(return_value={"fines": 0.0, "PL": "Grade01"}),
+            MagicMock(return_value=live_values),
         )
         service_id = blocking_rules_fixture.create_integration()
         response = blocking_rules_fixture.post_validate(
             service_id,
-            "has('PL') and get('PL') not in ['Grade06', 'Grade07']",
-        )
-        assert isinstance(response, Response)
-        assert response.status_code == 200
-
-    def test_has_guarded_rule_validates_with_the_field_absent(
-        self,
-        blocking_rules_fixture: BlockingRulesFixture,
-        monkeypatch: MonkeyPatch,
-    ) -> None:
-        """The same rule validates even when the test patron has no such field,
-        which a bare {PL} placeholder would not."""
-        monkeypatch.setattr(
-            BlockingRulesFixture.FETCH_PATCH,
-            MagicMock(return_value={"fines": 0.0}),
-        )
-        service_id = blocking_rules_fixture.create_integration()
-        response = blocking_rules_fixture.post_validate(
-            service_id,
-            "has('PL') and get('PL') not in ['Grade06', 'Grade07']",
+            "has('PL') and get('PL')[0] not in ['Grade06', 'Grade07']",
         )
         assert isinstance(response, Response)
         assert response.status_code == 200

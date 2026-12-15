@@ -19,11 +19,13 @@ MAX_RULE_LENGTH = 1000
 MAX_MESSAGE_LENGTH = 1000
 
 # Placeholder keys: alphanumeric + underscore, e.g. {patron_type}, {fines}
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_KEY_PATTERN = r"[A-Za-z0-9_]+"
+_PLACEHOLDER_RE = re.compile(rf"\{{({_KEY_PATTERN})\}}")
 
-# The same key syntax as a placeholder, but matched against a whole string.
-# Used to check the key passed to the has()/get() rule functions.
-_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# The same key syntax, used with .fullmatch() to check the key passed to the
+# has()/get() rule functions.  Sharing _KEY_PATTERN keeps the two in step: a
+# key those functions accept is exactly a key that could be written {key}.
+_KEY_RE = re.compile(_KEY_PATTERN)
 
 # Variable name prefix used when compiling placeholders to safe identifiers.
 _VAR_PREFIX = "__v_"
@@ -226,7 +228,7 @@ def _check_lookup_key(function_name: str, key: Any) -> str:
     :raises PalaceValueError: If the key is not a string, or does not look like
         a placeholder name.
     """
-    if not isinstance(key, str) or not _KEY_RE.match(key):
+    if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
         raise PalaceValueError(
             f"{function_name}() takes a field name made up of letters, digits "
             f"and underscores, got {key!r}."
@@ -247,13 +249,16 @@ def make_values_evaluator(
     * ``get(key, default=None)`` — the value of *key*, or *default* if absent.
 
     Both take the field name as a plain string literal, e.g. ``has('PL')``.
-    That matters: a ``{PL}`` placeholder is resolved before the rule runs, and
-    a rule that names a placeholder the patron does not have fails before it
-    can test for it.  A string argument is invisible to placeholder
-    resolution, so a rule can guard on a field that is only there for some
-    patrons::
+    That matters: a ``{PL}`` placeholder is given a value before the rule runs,
+    and a rule that names a placeholder the patron does not have fails before
+    it can test for it.  A name written without braces is not substituted, so a
+    rule can guard on a field that is only there for some patrons::
 
-        has('PL') and get('PL') not in ['Grade06', 'Grade07']
+        has('PL') and get('PL')[0] not in ['Grade06', 'Grade07']
+
+    The ``[0]`` is not incidental: a SIP2 field the client does not know by
+    name arrives as a *list* of its values, so ``get('PL')`` is ``['Grade01']``
+    rather than ``'Grade01'``.  See ``docs/FUNCTIONS.md``.
 
     Use this for every evaluator that runs a library's rules, both at
     authentication time and at admin-save validation time, so that a rule
@@ -316,7 +321,10 @@ def validate_rule_expression(
     :param test_values: Mapping of placeholder key → test value used for the
         trial evaluation.  For live validation this is the dict returned by
         the provider's ``fetch_live_rule_validation_values``.
-    :param evaluator: A locked-down evaluator from :func:`make_evaluator`.
+    :param evaluator: A locked-down evaluator from
+        :func:`make_values_evaluator`, built over the same values.  An
+        evaluator from :func:`make_evaluator` has no ``has``/``get`` and
+        rejects any rule that calls them.
     :raises RuleValidationError: On any validation failure.
     """
     if not expr or not expr.strip():
@@ -372,7 +380,10 @@ def evaluate_rule_expression_strict_bool(
 
     :param expr: The raw rule expression string (same as stored).
     :param values: Mapping of placeholder key → runtime value.
-    :param evaluator: A locked-down evaluator from :func:`make_evaluator`.
+    :param evaluator: A locked-down evaluator from
+        :func:`make_values_evaluator`, built over the same values.  An
+        evaluator from :func:`make_evaluator` has no ``has``/``get`` and
+        rejects any rule that calls them.
     :param rule_name: Optional identifier for the rule, included in error messages.
     :returns: ``True`` if the patron should be *blocked*, ``False`` otherwise.
     :raises RuleEvaluationError: On missing placeholders, parse/eval errors, or

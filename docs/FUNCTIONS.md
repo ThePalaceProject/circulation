@@ -108,8 +108,10 @@ this causes the rule to **fail open**.
 ### Examples
 
 ```python
-# Compare a field that is only sent for some patrons
-has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']
+# Compare a field that is only sent for some patrons.  A field the Palace
+# Manager does not know by name arrives as a list, hence the [0] — see
+# "Unrecognised SIP2 fields arrive as lists" under Notes.
+has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
 # Treat a missing field as a known value
 get('PL', 'Grade12') == 'Grade12'
@@ -154,11 +156,16 @@ this causes the rule to **fail open**.
 
 ```python
 # Block only patrons who have a grade-level field below grade 6
-has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']
+has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
 # Block patrons for whom the ILS sent no expiry date at all
-not has('expire_date')
+not has('sipserver_patron_expiration')
 ```
+
+Take care with the second form. `has()` cannot tell a field the patron does
+not have from a field name you have misspelled, so `not has('sipserver_patron_expiraton')`
+blocks **everybody**. Validation cannot catch that either — see
+[Notes](#notes).
 
 ---
 
@@ -240,15 +247,30 @@ few hundred pupils can produce thousands of errors a day.
 Write it with [`has`](#has) and [`get`](#get) instead:
 
 ```python
-# RIGHT — only patrons who have a PL field are considered at all
+# STILL WRONG — PL arrives as a list, so this blocks every grade, 6-12 included
 has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
+
+# RIGHT
+has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
 ```
 
-`has('PL')` works where `{PL}` cannot because the field name is a quoted string.
-Placeholder substitution looks for `{...}` and never looks inside a string, so
-no value for `PL` is collected in advance and nothing fails before the rule
+`PL` is not one of the SIP2 fields the Palace Manager knows by name, so its
+value arrives as a **list**: `['Grade03']`, not `'Grade03'`. A list never equals
+a grade string, so without the `[0]` the `not in` test is always true and the
+rule blocks every patron who has the field. Read
+[Unrecognised SIP2 fields arrive as lists](#notes) before writing a rule
+against a field that is not in the list the validation screen shows as a plain
+string.
+
+`has('PL')` works where `{PL}` cannot because it writes the field name
+**without braces**. Substitution looks for `{...}`, finds nothing to replace,
+and so collects no value for `PL` in advance; nothing can fail before the rule
 runs. `has('PL')` then simply reports `False`, `and` stops there, and the patron
 is not blocked.
+
+It is the missing braces that do this, not the quotes. Substitution is textual
+and does not know where a string begins, so `has('{PL}')` **is** rewritten and
+fails exactly like a bare `{PL}`. Write the name plain: `has('PL')`.
 
 ---
 
@@ -280,19 +302,45 @@ is not blocked.
   every patron — see
   [the worked example](#worked-example--a-field-that-is-only-sent-for-some-patrons)
   above.
+- **Unrecognised SIP2 fields arrive as lists** — the Palace Manager knows a
+  set of SIP2 field codes by name (`AA`, `BV`, the Georgia `PA`/`PC`/`PI`/`PB`
+  extensions, the Polaris ones, and so on) and gives each a plain value. Any
+  *other* code — an extension this codebase does not list, such as `PL` — is
+  stored under its two-letter code with its value in a **list**, because SIP2
+  allows a field to repeat.
+
+  So `{PL}` and `get('PL')` give `['Grade03']`, not `'Grade03'`. A list never
+  equals a string, which makes comparisons quietly do the opposite of what they
+  look like: `get('PL') not in ['Grade06', ...]` is **always true**, and
+  `{PL} == 'Grade03'` is **always false**. Index the value to compare it:
+
+  ```python
+  get('PL')[0] not in ['Grade06', 'Grade07']
+  ```
+
+  The validation screen shows the value it received, so a value displayed in
+  brackets is a list and needs indexing.
 - **Where rule errors show up** — a broken rule behaves differently in each of
   the three places it is handled:
 
   - *Saving the authentication service* — the rule is **accepted**. Only its
     name, uniqueness, length and message are checked; the expression is not
     evaluated at all.
-  - *Admin UI rule validation* — the rule is **rejected**, with an explanation:
-    an unlisted function (the allowed ones are named), an unknown field, a
-    syntax error, or a result that is not `True`/`False`. It runs the rule
-    against a real patron fetched from the ILS.
+  - *Admin UI rule validation* — the rule is **rejected**, with an
+    explanation: an unlisted function (the allowed ones are named), a
+    `{placeholder}` the test patron does not have, a syntax error, or a result
+    that is not `True`/`False`. It runs the rule against a real patron fetched
+    from the ILS.
   - *Authentication* — the rule **fails open**: the error is logged, that rule
     is skipped, the patron is **not** blocked by it, and the library's
     remaining rules are still evaluated.
+
+  Validation cannot check a name inside `has()` or `get()`. A misspelled
+  `{PL}` is rejected and the available fields are listed; a misspelled
+  `has('Pl')` is accepted and quietly reports `False` for every patron, for
+  ever. That is the price of being able to ask about a field that may be
+  absent — there is no way to tell the two apart. Copy field names from the
+  validation screen rather than typing them.
 
   Because saving does not evaluate anything, always validate a rule before
   relying on it, and validate it against patron data that represents the

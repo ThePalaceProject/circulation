@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 import pytest
 
 from palace.util.exceptions import PalaceValueError
 
 from palace.manager.api.authentication.patron_blocking_rules.rule_engine import (
+    _KEY_RE,
     MAX_MESSAGE_LENGTH,
     MAX_RULE_LENGTH,
     CompiledRule,
@@ -456,103 +458,116 @@ class TestAgeInYears:
 class TestMakeValuesEvaluator:
     """Tests for :func:`~palace.manager.api.authentication.patron_blocking_rules.rule_engine.make_values_evaluator`."""
 
-    # A grade-level field that the ILS only sends for some patrons, and the
-    # grades that are *not* blocked.  Values here are made up.
-    _UPPER_GRADES = ["Grade06", "Grade07", "Grade08"]
-    _TARGET_RULE = "has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']"
+    # A grade-level field that the ILS sends only for some patrons.  SIP2
+    # delivers a field it does not know by name as a list of its values, so the
+    # value is ["Grade01"], never "Grade01" — the rule has to index it.  Grades
+    # and field values here are made up.
+    _UPPER_GRADES = ("Grade06", "Grade07", "Grade08")
+    _TARGET_RULE = "has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']"
 
-    def test_has_is_true_for_a_present_key(self):
-        evaluator = make_values_evaluator({"PL": "Grade01"})
-        assert evaluate_rule_expression_strict_bool(
-            "has('PL')", {"PL": "Grade01"}, evaluator
-        )
+    @pytest.mark.parametrize(
+        "expr,values,expected",
+        [
+            pytest.param("has('PL')", {"PL": ["Grade01"]}, True, id="present"),
+            pytest.param("has('PL')", {"patron_type": "adult"}, False, id="absent"),
+            pytest.param("has('PL')", {}, False, id="no-fields-at-all"),
+            pytest.param("has('PL')", {"PL": []}, True, id="present-but-empty"),
+            pytest.param(
+                "get('PL')[0] == 'Grade01'", {"PL": ["Grade01"]}, True, id="get-value"
+            ),
+            pytest.param("get('PL') == None", {}, True, id="get-absent-is-none"),
+            pytest.param(
+                "get('PL', 'Grade12') == 'Grade12'", {}, True, id="get-default"
+            ),
+            pytest.param(
+                "get('PL', 'Grade12')[0] == 'Grade01'",
+                {"PL": ["Grade01"]},
+                True,
+                id="get-default-ignored-when-present",
+            ),
+        ],
+    )
+    def test_has_and_get_read_the_values(
+        self, expr: str, values: dict[str, Any], expected: bool
+    ) -> None:
+        evaluator = make_values_evaluator(values)
+        assert evaluate_rule_expression_strict_bool(expr, values, evaluator) is expected
 
-    def test_has_is_false_for_an_absent_key(self):
-        evaluator = make_values_evaluator({"patron_type": "adult"})
-        assert not evaluate_rule_expression_strict_bool(
-            "has('PL')", {"patron_type": "adult"}, evaluator
-        )
-
-    def test_has_does_not_bind_the_key_as_a_placeholder(self):
-        # The point of has(): naming the field as a string keeps it out of
-        # placeholder resolution, so an absent field does not raise.
-        values: dict[str, object] = {}
+    def test_has_does_not_bind_the_key_as_a_placeholder(self) -> None:
+        # The point of has(): naming the field without braces keeps it out of
+        # placeholder substitution, so an absent field does not raise.
+        values: dict[str, Any] = {}
+        compiled = compile_rule_expression("has('PL')")
+        assert compiled.var_map == {}
         evaluator = make_values_evaluator(values)
         assert not evaluate_rule_expression_strict_bool("has('PL')", values, evaluator)
 
-    def test_get_returns_the_value(self):
-        values = {"PL": "Grade01"}
+    def test_braces_inside_a_string_are_still_substituted(self) -> None:
+        # Quoting does not protect a placeholder: substitution is textual, so
+        # has('{PL}') binds PL after all and fails when it is absent.  It is
+        # the absence of braces that makes has('PL') safe, not the quotes.
+        values: dict[str, Any] = {}
+        assert compile_rule_expression("has('{PL}')").var_map == {"PL": "__v_PL"}
         evaluator = make_values_evaluator(values)
-        assert evaluate_rule_expression_strict_bool(
-            "get('PL') == 'Grade01'", values, evaluator
-        )
+        with pytest.raises(RuleEvaluationError):
+            evaluate_rule_expression_strict_bool("has('{PL}')", values, evaluator)
 
-    def test_get_returns_none_when_absent_and_no_default(self):
-        values: dict[str, object] = {}
+    def test_values_are_read_at_call_time(self) -> None:
+        values: dict[str, Any] = {}
         evaluator = make_values_evaluator(values)
-        assert evaluate_rule_expression_strict_bool(
-            "get('PL') == None", values, evaluator
-        )
-
-    def test_get_returns_the_default_when_absent(self):
-        values: dict[str, object] = {}
-        evaluator = make_values_evaluator(values)
-        assert evaluate_rule_expression_strict_bool(
-            "get('PL', 'Grade12') == 'Grade12'", values, evaluator
-        )
-
-    def test_get_ignores_the_default_when_present(self):
-        values = {"PL": "Grade01"}
-        evaluator = make_values_evaluator(values)
-        assert evaluate_rule_expression_strict_bool(
-            "get('PL', 'Grade12') == 'Grade01'", values, evaluator
-        )
-
-    def test_values_are_read_at_call_time(self):
-        values: dict[str, object] = {}
-        evaluator = make_values_evaluator(values)
-        values["PL"] = "Grade01"
+        values["PL"] = ["Grade01"]
         assert evaluate_rule_expression_strict_bool("has('PL')", values, evaluator)
 
     @pytest.mark.parametrize(
         "expr",
         [
-            "has('')",
-            "has('not a key')",
-            "has('PL-grade')",
-            "has(1)",
-            "has(None)",
-            "get('')",
-            "get('not a key')",
-            "get('PL-grade')",
-            "get(1)",
-            "get(None)",
+            pytest.param("has('')", id="has-empty"),
+            pytest.param("has('not a key')", id="has-spaces"),
+            pytest.param("has('PL-grade')", id="has-hyphen"),
+            pytest.param("has('PL\n')", id="has-trailing-newline"),
+            pytest.param("has(1)", id="has-int"),
+            pytest.param("has(None)", id="has-none"),
+            pytest.param("get('')", id="get-empty"),
+            pytest.param("get('not a key')", id="get-spaces"),
+            pytest.param("get('PL-grade')", id="get-hyphen"),
+            pytest.param("get('PL\n')", id="get-trailing-newline"),
+            pytest.param("get(1)", id="get-int"),
+            pytest.param("get(None)", id="get-none"),
         ],
     )
-    def test_a_key_that_is_not_a_field_name_is_rejected(self, expr):
-        values: dict[str, object] = {}
+    def test_a_key_that_is_not_a_field_name_is_rejected(self, expr: str) -> None:
+        values: dict[str, Any] = {}
         evaluator = make_values_evaluator(values)
         with pytest.raises(RuleEvaluationError):
             evaluate_rule_expression_strict_bool(expr, values, evaluator)
 
-    def test_the_rejected_key_is_reported_at_admin_save(self):
-        values: dict[str, object] = {}
+    def test_a_key_is_accepted_exactly_when_a_placeholder_would_be(self) -> None:
+        # _KEY_RE and _PLACEHOLDER_RE share one character class, so the two
+        # cannot drift apart.
+        for key in ("PL", "fines", "patron_type", "a1_B2"):
+            assert _KEY_RE.fullmatch(key)
+            assert compile_rule_expression("{" + key + "}").var_map == {
+                key: f"__v_{key}"
+            }
+
+    def test_the_rejected_key_is_reported_at_admin_save(self) -> None:
+        values: dict[str, Any] = {}
         evaluator = make_values_evaluator(values)
         with pytest.raises(RuleValidationError) as exc_info:
             validate_rule_expression("has('PL-grade')", values, evaluator)
         assert "PL-grade" in str(exc_info.value.message)
 
-    def test_check_lookup_key_raises_palace_value_error(self):
+    def test_check_lookup_key_raises_palace_value_error(self) -> None:
         # The functions are bound over the values dict, so reach them the way
         # the evaluator does.
         evaluator = make_values_evaluator({})
         with pytest.raises(PalaceValueError):
             evaluator.functions["has"]("PL-grade")
 
-    def test_a_non_bool_result_still_errors_rather_than_blocking(self):
+    def test_a_non_bool_result_still_errors_rather_than_blocking(self) -> None:
         # get() can return anything, so a rule can end up non-boolean.  The
         # strict-bool check must catch that instead of treating it as a block.
-        values: dict[str, object] = {}
+        values: dict[str, Any] = {}
         evaluator = make_values_evaluator(values)
         with pytest.raises(RuleEvaluationError) as exc_info:
             evaluate_rule_expression_strict_bool(
@@ -560,20 +575,20 @@ class TestMakeValuesEvaluator:
             )
         assert "did not return a boolean" in str(exc_info.value.message)
 
-    def test_default_functions_are_still_available(self):
+    def test_default_functions_are_still_available(self) -> None:
         values = {"fines": "12"}
         evaluator = make_values_evaluator(values)
         assert evaluate_rule_expression_strict_bool(
             "int({fines}) > 10", values, evaluator
         )
 
-    def test_has_and_get_are_listed_as_allowed_functions(self):
+    def test_has_and_get_are_listed_as_allowed_functions(self) -> None:
         evaluator = make_values_evaluator({})
         assert "has" in evaluator.functions
         assert "get" in evaluator.functions
         assert "age_in_years" in evaluator.functions
 
-    def test_allowed_functions_can_be_overridden(self):
+    def test_allowed_functions_can_be_overridden(self) -> None:
         # EvalWithCompoundTypes adds list/dict/set/tuple of its own, so check
         # that the rule-engine functions are gone rather than the whole set.
         evaluator = make_values_evaluator({}, allowed_functions={})
@@ -582,51 +597,61 @@ class TestMakeValuesEvaluator:
         assert "has" in evaluator.functions
         assert "get" in evaluator.functions
 
-    def test_make_evaluator_does_not_offer_has_and_get(self):
+    def test_make_evaluator_does_not_offer_has_and_get(self) -> None:
         # The plain evaluator is unchanged; only make_values_evaluator can
         # supply functions that read the values.
         assert "has" not in make_evaluator().functions
         assert "get" not in make_evaluator().functions
 
-    def test_target_rule_blocks_a_lower_grade(self):
-        values = {"PL": "Grade01", "sipserver_patron_class": "PLAY Card"}
+    @pytest.mark.parametrize(
+        "values,blocked",
+        [
+            pytest.param({"PL": ["Grade01"]}, True, id="lower-grade-blocked"),
+            pytest.param({"PL": ["Grade07"]}, False, id="upper-grade-not-blocked"),
+            pytest.param(
+                {"sipserver_patron_class": "Patron"},
+                False,
+                id="no-grade-field-not-blocked",
+            ),
+        ],
+    )
+    def test_target_rule(self, values: dict[str, Any], blocked: bool) -> None:
         evaluator = make_values_evaluator(values)
-        assert evaluate_rule_expression_strict_bool(
+        result = evaluate_rule_expression_strict_bool(
             self._TARGET_RULE, values, evaluator
         )
+        assert result is blocked
 
-    def test_target_rule_does_not_block_an_upper_grade(self):
-        values = {"PL": "Grade07", "sipserver_patron_class": "PLAY Card"}
-        evaluator = make_values_evaluator(values)
-        assert not evaluate_rule_expression_strict_bool(
-            self._TARGET_RULE, values, evaluator
-        )
+    def test_target_rule_without_indexing_blocks_every_grade(self) -> None:
+        # Why the target rule indexes the value.  Comparing the list itself to
+        # a grade string is never equal, so `not in` is always True and the
+        # rule blocks upper grades too.  This is the shape to avoid.
+        unindexed = f"has('PL') and get('PL') not in {list(self._UPPER_GRADES)!r}"
+        for grade in ("Grade01", "Grade07"):
+            values = {"PL": [grade]}
+            evaluator = make_values_evaluator(values)
+            assert evaluate_rule_expression_strict_bool(unindexed, values, evaluator)
 
-    def test_target_rule_does_not_block_a_patron_without_the_field(self):
-        values = {"sipserver_patron_class": "Patron"}
-        evaluator = make_values_evaluator(values)
-        assert not evaluate_rule_expression_strict_bool(
-            self._TARGET_RULE, values, evaluator
-        )
-
-    def test_target_rule_validates_at_admin_save(self):
-        values = {"PL": "Grade01", "sipserver_patron_class": "PLAY Card"}
-        evaluator = make_values_evaluator(values)
-        assert validate_rule_expression(self._TARGET_RULE, values, evaluator) is None
-
-    def test_target_rule_validates_without_the_field(self):
+    @pytest.mark.parametrize(
+        "values",
+        [
+            pytest.param({"PL": ["Grade01"]}, id="field-present"),
+            pytest.param({"sipserver_patron_class": "Patron"}, id="field-absent"),
+        ],
+    )
+    def test_target_rule_validates_at_admin_save(self, values: dict[str, Any]) -> None:
         # Admin-save validation runs against whatever the test patron has.  A
         # test patron with no PL field must not make the rule unsaveable.
-        values = {"sipserver_patron_class": "Patron"}
         evaluator = make_values_evaluator(values)
-        assert validate_rule_expression(self._TARGET_RULE, values, evaluator) is None
+        # Raises RuleValidationError if the rule is not saveable.
+        validate_rule_expression(self._TARGET_RULE, values, evaluator)
 
-    def test_a_bare_placeholder_still_raises_without_the_field(self):
+    def test_a_bare_placeholder_still_raises_without_the_field(self) -> None:
         # The behaviour has()/get() exists to work around, kept under test so
-        # the eager-resolution contract does not change by accident.
+        # the eager-substitution contract does not change by accident.
         values = {"sipserver_patron_class": "Patron"}
         evaluator = make_values_evaluator(values)
         with pytest.raises(RuleEvaluationError):
             evaluate_rule_expression_strict_bool(
-                "{PL} not in " + repr(self._UPPER_GRADES), values, evaluator
+                f"{{PL}} not in {list(self._UPPER_GRADES)!r}", values, evaluator
             )
