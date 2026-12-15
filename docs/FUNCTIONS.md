@@ -108,9 +108,9 @@ this causes the rule to **fail open**.
 ### Examples
 
 ```python
-# Compare a field that is only sent for some patrons.  A field the Palace
-# Manager does not know by name arrives as a list, hence the [0] — see
-# "Unrecognised SIP2 fields arrive as lists" under Notes.
+# Block patrons whose grade-level field is not one of the listed grades.
+# A field the Palace Manager does not know by name arrives as a list,
+# hence the [0] — see "Unrecognised SIP2 fields arrive as lists" below.
 has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
 # Treat a missing field as a known value
@@ -155,8 +155,10 @@ this causes the rule to **fail open**.
 ### Examples
 
 ```python
-# Block only patrons who have a grade-level field below grade 6
-has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
+# Block only patrons who have a grade-level field below grade 6.
+# Every grade that must NOT be blocked has to be listed: the test is
+# "not one of these", so a grade left out of the list is blocked.
+has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
 
 # Block patrons for whom the ILS sent no expiry date at all
 not has('sipserver_patron_expiration')
