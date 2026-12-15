@@ -5,7 +5,7 @@ from collections import defaultdict
 from typing import Any, Final, Literal, Self, overload
 
 from pydantic import Field, field_validator, model_validator
-from sqlalchemy import and_
+from sqlalchemy import and_, desc, nullslast
 from sqlalchemy.orm import Query, Session
 
 from palace.util.exceptions import PalaceValueError
@@ -29,9 +29,14 @@ from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.edition import Edition
 from palace.manager.sqlalchemy.model.identifier import Identifier
 from palace.manager.sqlalchemy.model.licensing import LicensePool, RightsStatus
-from palace.manager.sqlalchemy.model.periodical import Periodical, PeriodicalVolume
+from palace.manager.sqlalchemy.model.periodical import (
+    Periodical,
+    PeriodicalVolume,
+    SerialType,
+)
 from palace.manager.sqlalchemy.model.resource import Hyperlink, Resource
 from palace.manager.sqlalchemy.util import get_one, get_one_or_create
+from palace.manager.util import TitleProcessor
 from palace.manager.util.languages import LanguageCodes
 from palace.manager.util.median import median
 from palace.manager.util.permanent_work_id import BOOK_GROUPING_CATEGORY
@@ -98,8 +103,9 @@ class BibliographicData(BaseMutableData):
     """The serial this is an issue of, as the source described it.
 
     This is the unresolved side of the periodical fields: what a feed said,
-    before anything has been looked up or created. An importer reads it and
-    fills in the three fields below. The fields below are the resolved side,
+    before anything has been looked up or created. ``apply`` reads it, finds
+    or creates the serial's rows, and writes their ids onto the edition it is
+    applying. The fields below are the resolved side,
     database ids that are copied from edition to edition when source editions
     are merged into a presentation edition, and nothing fills them in from a
     feed.
@@ -577,15 +583,9 @@ class BibliographicData(BaseMutableData):
 
         # Written through `set_periodical` rather than onto the three foreign
         # key columns, so that `edition.periodical` is right straight away.
-        # Assigning the columns alone leaves a relationship that has already
-        # been loaded pointing at the old magazine until the session is
-        # expired, and `Work.periodical` reads it through that relationship --
-        # which is the stale answer this method exists to prevent.
-        #
-        # `set_periodical` also refuses a volume belonging to a different
-        # periodical. That pair cannot be built here, since the three values
-        # are merged as a unit from a single source, so the check is there to
-        # catch an extractor that has gone wrong rather than to be relied on.
+        # Assigning the columns alone leaves an already-loaded relationship
+        # pointing at the old magazine until the session is expired, and
+        # `Work.periodical` reads it through that relationship.
         periodical_id, volume_id, issue_position = new
         edition.set_periodical(
             db.get(Periodical, periodical_id) if periodical_id is not None else None,
@@ -902,6 +902,254 @@ class BibliographicData(BaseMutableData):
             edition.updated_at = updated_at
             edition.updated_at_data_hash = self.calculate_hash()
 
+    def _report_guessed_serial_type(
+        self,
+        data: PeriodicalData,
+        identifier: Identifier | None,
+        data_source: DataSource,
+        collection: Collection | None,
+    ) -> None:
+        """Report a serial whose kind we had to guess.
+
+        A feed that names its serials with the schema.org ``schema:Periodical``
+        key has already lost the difference between a magazine, a journal and a
+        newspaper. We read it as a magazine, so a journal sent that way is
+        stored as a magazine and nothing in the feed gets the difference back.
+        The only way to put that right is to ask the vendor which of the three
+        they mean, so this says enough to find them.
+
+        This is reported once for each periodical we create, rather than once
+        for each issue. A weekly title would otherwise write the same line
+        fifty-two times a year.
+
+        :param data: What the feed said about the serial.
+        :param identifier: The serial's identifier, if it had one.
+        :param data_source: Where the metadata came from.
+        :param collection: The collection being imported into, if there is one.
+        """
+        self.log.warning(
+            "Read %r as a magazine, but the feed only said it is a periodical "
+            "(the schema:Periodical key), so this may really be a journal or a "
+            "newspaper. Identifier: %s. Collection: %s. Data source: %s. "
+            "Ask the vendor to say which of the three they mean.",
+            data.title,
+            identifier.urn if identifier is not None else "none",
+            (
+                f"{collection.name} (id={collection.id})"
+                if collection is not None
+                else "none"
+            ),
+            data_source.name,
+        )
+
+    def _update_periodical(
+        self,
+        db: Session,
+        edition: Edition,
+        data_source: DataSource,
+        collection: Collection | None,
+    ) -> tuple[Periodical | None, bool]:
+        """Link this edition to the serial it is an issue of.
+
+        The periodical and its volume are created the first time they are seen
+        and reused afterwards, so importing a second issue of a magazine adds
+        an issue rather than another magazine.
+
+        :param db: Database session.
+        :param edition: The issue being imported.
+        :param data_source: Where this metadata came from.
+        :param collection: The collection being imported into, used only when
+            reporting a serial whose kind we had to guess.
+        :return: The periodical this edition is an issue of, or None if the
+            source did not say it is one, and whether the edition's link
+            changed. The caller needs the second half: the three columns are
+            set here rather than copied by ``_update_basic_fields``, so without
+            it an issue that gains a magazine would leave the work's combined
+            presentation edition pointing at nothing.
+        """
+        data = self.periodical
+        if data is None:
+            # Most publications are books, so this is the usual answer.
+            return None, False
+
+        identifier = data.identifier.load(db)[0] if data.identifier else None
+        sort_title = TitleProcessor.sort_title_for(data.sort_title or data.title)
+
+        if identifier is None and not sort_title:
+            self.log.warning(
+                "Ignoring the serial an issue from %s belongs to: the feed gave "
+                "it neither an identifier nor a title, so there would be "
+                "nothing to recognize it by and every import would create "
+                "another row.",
+                data_source.name,
+            )
+            return None, False
+
+        periodical, is_new = Periodical.lookup(db, identifier, data_source, sort_title)
+
+        if is_new:
+            periodical.title = data.title
+            periodical.sort_title = sort_title
+            periodical.serial_type = data.serial_type
+            periodical.publisher = data.publisher
+            periodical.language = data.language
+            periodical.data_source = data_source
+            if data.serial_type_guessed:
+                self._report_guessed_serial_type(
+                    data, identifier, data_source, collection
+                )
+        else:
+            if (
+                data.serial_type is not None
+                and not data.serial_type_guessed
+                and (
+                    data.serial_type != SerialType.PERIODICAL
+                    or periodical.serial_type is None
+                )
+            ):
+                # A kind the feed named beats one inferred from the
+                # schema:Periodical key, whichever arrived first. PERIODICAL
+                # is the exception: it means "some sort of serial", so it
+                # fills an empty kind but never replaces a magazine or a
+                # journal we already know, which would otherwise flip back and
+                # forth between two sources that disagree.
+                periodical.serial_type = data.serial_type
+
+            # A magazine is first created from whichever issue arrives first,
+            # and that issue may not have carried everything. A later issue
+            # fills in what is still missing, but never overwrites what is
+            # already there: the row is shared, and the first source to say
+            # something keeps the say. Writing only what is empty also leaves
+            # the row untouched on the ordinary re-import, which is what keeps
+            # a run's workers from queueing up on it.
+            for field, value in (
+                ("title", data.title),
+                ("sort_title", sort_title),
+                ("publisher", data.publisher),
+                ("language", data.language),
+            ):
+                if value and not getattr(periodical, field):
+                    setattr(periodical, field, value)
+
+        volume = None
+        if data.volume_label:
+            # The unique constraint on (periodical_id, label) means two issues
+            # of one volume cannot each create a row. `interchangeable` is
+            # insurance behind it, and costs nothing while it holds: if a
+            # duplicate ever did get in, the default would raise for every
+            # later issue of that volume rather than only the import that
+            # made it.
+            volume, _ = get_one_or_create(
+                db,
+                PeriodicalVolume,
+                periodical=periodical,
+                label=data.volume_label,
+                on_multiple="interchangeable",
+                create_method_kwargs={"position": data.volume_position},
+            )
+
+        # The position is stored as the extractor worked it out, which means a
+        # volume mixing issues a feed numbered with issues we placed by their
+        # date sorts wrongly: the first are small numbers and the second are
+        # dates like 20261101. `PeriodicalData.issue_position_from_date` says
+        # which are which, but bringing them onto one scale means seeing a
+        # whole volume at once, and each issue is applied in its own task.
+        # That belongs in a job that runs over a finished volume.
+        link_changed = (
+            edition.periodical != periodical
+            or edition.periodical_volume != volume
+            or edition.issue_position != data.issue_position
+        )
+        edition.set_periodical(periodical, volume, data.issue_position)
+
+        return periodical, link_changed
+
+    def _refresh_periodical_cover(
+        self, db: Session, periodical: Periodical, edition: Edition
+    ) -> None:
+        """Show the periodical the cover of its most recent issue.
+
+        ``_newest_issue_cover`` picks the winning issue; this decides whether
+        the periodical's row needs the write.
+
+        The periodical's row is shared by every issue in an import, so it is
+        only written when the cover actually moves. Re-importing an old issue
+        emits no update at all, which keeps workers from queuing up behind
+        each other on the one row.
+
+        :param db: Database session.
+        :param periodical: The periodical to update.
+        :param edition: The issue that has just been imported.
+        """
+        if edition.cover_id is None:
+            # An issue with no cover cannot become the periodical's, so there
+            # is nothing to look up.
+            return
+
+        cover_id = self._newest_issue_cover(db, periodical)
+        if cover_id is None or periodical.cover_id == cover_id:
+            return
+
+        # Another issue of this magazine can commit between the read above and
+        # the write below, so take the row and read again. `populate_existing`
+        # is what makes the wait worth anything: it refreshes the row, so the
+        # second read sees what the other task committed.
+        #
+        # The lock must be FOR NO KEY UPDATE. The issue's `periodical_id` is
+        # already written, and the foreign key behind it holds FOR KEY SHARE
+        # on this row until the transaction ends; FOR UPDATE conflicts with
+        # that, so two issues would deadlock. This is also the lock the UPDATE
+        # takes on its own.
+        db.query(Periodical).filter(Periodical.id == periodical.id).with_for_update(
+            key_share=True
+        ).populate_existing().one()
+
+        cover_id = self._newest_issue_cover(db, periodical)
+        if cover_id is not None and periodical.cover_id != cover_id:
+            periodical.cover_id = cover_id
+
+    @staticmethod
+    def _newest_issue_cover(db: Session, periodical: Periodical) -> int | None:
+        """Find the cover of the periodical's most recent issue that has one.
+
+        Issues are ordered by the date they came out, then by the position of
+        the volume they belong to, then by their own position within it, then
+        by id so that the answer never flaps between two issues we cannot tell
+        apart. At every level a missing value sorts behind one that is there.
+
+        Only real issues count. A combined edition carries the same magazine,
+        volume and position as the issue it stands for, and is rebuilt after
+        this runs, so counting it would hand back the cover a feed has just
+        replaced.
+
+        :param db: Database session.
+        :param periodical: The periodical whose issues are searched.
+        :return: The resource id of the winning cover, or None if no issue of
+            this periodical has one.
+        """
+        cover_id: int | None = (
+            db.query(Edition.cover_id)
+            .join(DataSource, Edition.data_source_id == DataSource.id)
+            .outerjoin(
+                PeriodicalVolume,
+                Edition.periodical_volume_id == PeriodicalVolume.id,
+            )
+            .filter(
+                Edition.periodical_id == periodical.id,
+                Edition.cover_id.isnot(None),
+                DataSource.name != DataSourceConstants.PRESENTATION_EDITION,
+            )
+            .order_by(
+                nullslast(desc(Edition.published)),
+                nullslast(desc(PeriodicalVolume.position)),
+                nullslast(desc(Edition.issue_position)),
+                desc(Edition.id),
+            )
+            .limit(1)
+            .scalar()
+        )
+        return cover_id
+
     def _update_edition_fields(
         self,
         db: Session,
@@ -1062,10 +1310,29 @@ class BibliographicData(BaseMutableData):
         # Process thumbnails
         self._process_thumbnails(db, data_source, link_objects)
 
+        # Link this edition to the serial it is an issue of. This happens
+        # before the edition's presentation is calculated, because the link is
+        # part of how an issue is grouped with the other issues of its
+        # magazine.
+        periodical, periodical_changed = self._update_periodical(
+            db, edition, data_source, collection
+        )
+        if periodical_changed:
+            # The work's presentation edition is a separate row that copies
+            # these three columns from its source editions. Without this, an
+            # issue that gains a magazine would never trigger that copy, and
+            # `Work.periodical` would keep coming back None.
+            work_requires_new_presentation_edition = True
+
         # Apply edition-level updates by delegating to helper method
         edition_changed = self._update_edition_fields(db, edition, replace)
         if edition_changed:
             work_requires_new_presentation_edition = True
+
+        # The edition's own cover is chosen inside the call above, so the
+        # periodical's cover can only be brought up to date afterwards.
+        if periodical is not None:
+            self._refresh_periodical_cover(db, periodical, edition)
 
         # Apply circulation data
         if self.circulation:

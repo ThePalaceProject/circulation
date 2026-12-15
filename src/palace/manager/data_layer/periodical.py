@@ -21,8 +21,9 @@ class PeriodicalData(BaseFrozenData):
     only that an issue belongs to a magazine called "Harper's" gives us a
     title and nothing else.
 
-    The OPDS 2.0 extractor fills this in from ``belongsTo``. Nothing reads it
-    yet; the importer that creates the rows comes in a later change.
+    The OPDS 2.0 extractor fills this in from ``belongsTo``, and
+    ``BibliographicData.apply`` turns it into ``periodicals`` and
+    ``periodical_volumes`` rows that the issue is linked to.
     """
 
     serial_type: SerialType | None = None
