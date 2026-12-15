@@ -99,9 +99,17 @@ class EditionConstants:
         COURSEWARE_MEDIUM,
     )
 
-    # These are the media types currently fulfillable by the default
-    # client.
-    FULFILLABLE_MEDIA = [BOOK_MEDIUM, AUDIO_MEDIUM]
+    # The media a patron can be offered, and the media restriction on the
+    # WorkList that stands for a library's whole collection, its one reader.
+    #
+    # Periodical issues are here whatever PALACE_PERIODICALS_ENABLED says.
+    # That WorkList is searched, never queried against the database, and
+    # Filter.universal_base_filter takes periodicals out of every search while
+    # the setting is off. The setting is sitewide, so turning it on puts
+    # issues into every library's top-level search at once, whether or not a
+    # library offers the Periodicals entry point and whether or not the
+    # clients its patrons use can open an issue.
+    FULFILLABLE_MEDIA = (BOOK_MEDIUM, PERIODICAL_MEDIUM, AUDIO_MEDIUM)
 
     medium_to_additional_type = {
         BOOK_MEDIUM: "http://schema.org/EBook",
