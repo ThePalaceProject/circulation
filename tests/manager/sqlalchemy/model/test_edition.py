@@ -157,6 +157,22 @@ class TestEdition:
         with pytest.raises(IntegrityError):
             db.session.flush()
 
+    def test_fulfillable_media(self) -> None:
+        # The media a patron can be offered. Named one by one rather than
+        # compared against the constant, so that a change to it has to be
+        # made here too.
+        assert Edition.FULFILLABLE_MEDIA == (
+            Edition.BOOK_MEDIUM,
+            Edition.PERIODICAL_MEDIUM,
+            Edition.AUDIO_MEDIUM,
+        )
+
+        # It is a global constant, so nothing can add to it in passing.
+        assert isinstance(Edition.FULFILLABLE_MEDIA, tuple)
+
+        # Every one of them is a medium the rest of the system knows.
+        assert set(Edition.FULFILLABLE_MEDIA) <= set(Edition.KNOWN_MEDIA)
+
     def test_audio_mpeg_is_audiobook(self):
         assert Edition.AUDIO_MEDIUM == Edition.medium_from_media_type("audio/mpeg")
 

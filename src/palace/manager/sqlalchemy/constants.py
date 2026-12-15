@@ -99,9 +99,21 @@ class EditionConstants:
         COURSEWARE_MEDIUM,
     )
 
-    # These are the media types currently fulfillable by the default
-    # client.
-    FULFILLABLE_MEDIA = [BOOK_MEDIUM, AUDIO_MEDIUM]
+    # The media a patron can be offered. It is read in one place: the
+    # media restriction on the WorkList that stands for a library's whole
+    # collection.
+    #
+    # A medium in this list is one the circulation manager will offer. It
+    # does not promise that an app can open it. Before turning periodicals
+    # on for a library, check that the clients its patrons use can read an
+    # issue.
+    #
+    # Periodical issues are in the list whatever the periodicals setting
+    # says. That WorkList is searched, never queried against the database,
+    # and while the setting is off Filter.universal_base_filter takes
+    # periodicals out of every search. So the setting still decides whether
+    # patrons see them, and this list does not need to ask a second time.
+    FULFILLABLE_MEDIA = (BOOK_MEDIUM, PERIODICAL_MEDIUM, AUDIO_MEDIUM)
 
     medium_to_additional_type = {
         BOOK_MEDIUM: "http://schema.org/EBook",

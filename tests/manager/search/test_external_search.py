@@ -13,6 +13,7 @@ from palace.manager.core.classifier import Classifier
 from palace.manager.feed.facets.feed import Facets
 from palace.manager.feed.facets.search import SearchFacets
 from palace.manager.feed.worklist.base import WorkList
+from palace.manager.feed.worklist.top_level import TopLevelWorkList
 from palace.manager.search.external_search import (
     ExternalSearchIndex,
 )
@@ -1300,6 +1301,40 @@ class TestSearchPeriodicals:
         services_fixture.set_sitewide_config_option("periodicals_enabled", enabled)
         fixture.expect_results([book], filter=Filter(media=[Edition.BOOK_MEDIUM]))
         fixture.expect_results([audiobook], filter=Filter(media=[Edition.AUDIO_MEDIUM]))
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_search_from_the_top_level_worklist(
+        self,
+        end_to_end_search_fixture: EndToEndSearchFixture,
+        services_fixture: ServicesFixture,
+        db: DatabaseTransactionFixture,
+        enabled: bool,
+    ) -> None:
+        # The WorkList that stands for a library's whole collection restricts
+        # itself to Edition.FULFILLABLE_MEDIA. Periodical issues are in that
+        # list, so what a patron gets at the top of the catalog is left to the
+        # setting alone. While the setting was the only thing keeping them out
+        # and the list was the other, turning it on showed issues under the
+        # Periodicals entry point but not here.
+        fixture = end_to_end_search_fixture
+        book, audiobook, issue = self._three_works(fixture, db)
+        fixture.populate_search_index()
+
+        services_fixture.set_sitewide_config_option("periodicals_enabled", enabled)
+
+        worklist = WorkList.top_level_for_library(db.session, db.default_library())
+        assert isinstance(worklist, TopLevelWorkList)
+        assert Edition.PERIODICAL_MEDIUM in worklist.media
+
+        # The book and the audiobook come back either way. They are what this
+        # list meant before periodicals were added to it, and the setting has
+        # nothing to say about them.
+        expect = [book, audiobook, issue] if enabled else [book, audiobook]
+        fixture.expect_results(
+            expect,
+            filter=Filter.from_worklist(db.session, worklist, None),
+            ordered=False,
+        )
 
     def test_custom_list_query_cannot_reach_periodicals(
         self,
