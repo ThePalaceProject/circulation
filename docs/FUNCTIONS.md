@@ -3,10 +3,14 @@
 Patron blocking rule expressions are evaluated by a locked-down
 [simpleeval](https://github.com/danthedeckie/simpleeval) sandbox.
 Only the functions listed below may be called inside a rule expression.
-Any reference to an unlisted function causes the rule to **fail open**
-(the patron is not blocked at runtime; the rule is accepted at admin-save time,
-though there is feedback in the Admin UI warning the user that there is a problem
-with the rule).
+
+A rule that names an unlisted function is still **saved** — saving the
+authentication service checks the rule's name, length and message, but does not
+evaluate the expression. The error shows up in the two places that do evaluate
+it: the Admin UI's rule validation **rejects** the rule and names the allowed
+functions, and at authentication time the rule **fails open** (it is logged and
+skipped, and the patron is not blocked by it). See
+[Where rule errors show up](#where-rule-errors-show-up).
 
 ---
 
@@ -104,17 +108,16 @@ this causes the rule to **fail open**.
 ### Examples
 
 ```python
-# Block PLAY Card holders below grade 6, where the grade field is only sent
-# for PLAY Card holders
-has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
+# Compare a field that is only sent for some patrons
+has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08']
 
 # Treat a missing field as a known value
 get('PL', 'Grade12') == 'Grade12'
 ```
 
-A rule must still end in a `True` or `False`. `get` can return anything, so
-`get('PL', 'Grade12')` on its own is not a rule — compare its result to
-something.
+`get` can return any value, and a rule must produce `True` or `False`, so
+compare its result to something rather than leaving it on its own:
+`get('PL', 'Grade12')` is not a rule.
 
 ---
 
@@ -207,6 +210,48 @@ int({expire_year}) < 2025
 
 ---
 
+## Worked example — a field that is only sent for some patrons
+
+SIP2 servers send different fields for different patrons. A library that sends
+pupils in grades PK-5 to a separate catalog may have a grade-level field, `PL`,
+that the ILS only fills in for pupil cards. Written the obvious way, the rule
+breaks for everybody else:
+
+```python
+# WRONG — fails for every patron whose record has no PL field
+{PL} not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
+```
+
+Adding a guard does **not** help, in either order:
+
+```python
+# STILL WRONG — both of these fail for a patron with no PL field
+{PL} != 'Grade06' and {sipserver_patron_class} == 'PLAY Card'
+{sipserver_patron_class} == 'PLAY Card' and {PL} != 'Grade06'
+```
+
+Every `{field_name}` in a rule is replaced by a variable and given a value
+*before* the rule is evaluated. A field the patron does not have has no value to
+give, so the rule fails while its values are being collected — before any
+comparison runs and before `and` can stop early. The result is a logged error on
+every authentication by every patron without the field, so one rule aimed at a
+few hundred pupils can produce thousands of errors a day.
+
+Write it with [`has`](#has) and [`get`](#get) instead:
+
+```python
+# RIGHT — only patrons who have a PL field are considered at all
+has('PL') and get('PL') not in ['Grade06', 'Grade07', 'Grade08', 'Grade09', 'Grade10', 'Grade11', 'Grade12']
+```
+
+`has('PL')` works where `{PL}` cannot because the field name is a quoted string.
+Placeholder substitution looks for `{...}` and never looks inside a string, so
+no value for `PL` is collected in advance and nothing fails before the rule
+runs. `has('PL')` then simply reports `False`, `and` stops there, and the patron
+is not blocked.
+
+---
+
 ## Notes
 
 - **String methods are available** — methods on Python `str` values can be
@@ -217,27 +262,47 @@ int({expire_year}) < 2025
   {patron_identifier}.startswith("1234")
   ```
 
-- **Fail-open behaviour** — any function call that raises an exception
-  (e.g. an unparseable date or a non-numeric string passed to `int()`)
-  causes the rule to be **skipped** at runtime (the patron is not blocked
-  by that rule) and the rule to be **accepted** at admin-save time (with
-  a warning in the Admin UI that there is a problem with the rule). Write
-  test rules carefully using representative patron data before enabling
-  them in production.
+- **Placeholder syntax** — field values from the remote patron_information
+  call are referenced as `{field_name}`, plus the normalised `{fines}` key
+  (a `float` derived from `fee_amount`).
+- **Which fields exist varies from patron to patron** — the fields a
+  `patron_information` response carries are not fixed. A field that is present
+  for one patron may be absent for another at the same library: ILSes commonly
+  send a field only for the kind of card it applies to. The Admin UI's rule
+  validation shows the fields returned for *one* test patron, so a field listed
+  there is not a field every patron has.
+
+  Referencing an absent field as `{field_name}` makes the rule **fail open**
+  and log an error on **every** authentication by a patron without it. That is
+  harmless for the patron and noisy for everyone else: it fills the logs,
+  can set off monitoring alarms, and writes the patron's fields into the log
+  message each time. Use [`has`](#has) to guard any field that is not sent for
+  every patron — see
+  [the worked example](#worked-example--a-field-that-is-only-sent-for-some-patrons)
+  above.
+- **Where rule errors show up** — a broken rule behaves differently in each of
+  the three places it is handled:
+
+  - *Saving the authentication service* — the rule is **accepted**. Only its
+    name, uniqueness, length and message are checked; the expression is not
+    evaluated at all.
+  - *Admin UI rule validation* — the rule is **rejected**, with an explanation:
+    an unlisted function (the allowed ones are named), an unknown field, a
+    syntax error, or a result that is not `True`/`False`. It runs the rule
+    against a real patron fetched from the ILS.
+  - *Authentication* — the rule **fails open**: the error is logged, that rule
+    is skipped, the patron is **not** blocked by it, and the library's
+    remaining rules are still evaluated.
+
+  Because saving does not evaluate anything, always validate a rule before
+  relying on it, and validate it against patron data that represents the
+  patrons it is meant to catch *and* the patrons it is meant to leave alone.
+- **A rule must produce `True` or `False`** — a rule whose result is anything
+  else (a string, a number, `None`) is rejected by validation and fails open at
+  authentication time. This matters with [`get`](#get), which can return any
+  value: compare its result to something rather than leaving it on its own.
 - **No other builtins** — Python builtins such as `len`, `str`, `float`,
   `abs`, and `round` are **not** available. If you need additional
   functions, request them via the standard feature-request process so they
   can be reviewed and added to `DEFAULT_ALLOWED_FUNCTIONS` in
   `rule_engine.py`.
-- **Placeholder syntax** — field values from the remote patron_information
-  call are referenced as `{field_name}`. All fields returned by the
-  `patron_information` command are available, plus the normalised `{fines}`
-  key (a `float` derived from `fee_amount`).
-- **Fields that are not always sent** — every `{field_name}` in a rule is
-  resolved *before* the rule runs, so a rule that names a field the patron
-  does not have fails open and logs an error, whatever the rest of the rule
-  says. Guards and `and` do not help: `{PL} != 'Grade06' and
-  {sipserver_patron_class} == 'PLAY Card'` still fails for a patron with no
-  `PL` field. For a field the ILS sends only for some patrons, use
-  [`has`](#has) and [`get`](#get), which name the field as a string and so
-  are not resolved in advance.
