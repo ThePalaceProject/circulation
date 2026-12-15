@@ -73,6 +73,16 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         | {role.lower(): role for role in Contributor.Role}
     )
 
+    # The media types we take an acquisition link in. A book or an audiobook
+    # comes in one of its own, and an issue of a periodical comes in one of
+    # those or in one of the issue formats as well.
+    _BOOK_AND_AUDIOBOOK_MEDIA_TYPES: Final[frozenset[str]] = frozenset(
+        (*MediaTypes.BOOK_MEDIA_TYPES, *MediaTypes.AUDIOBOOK_MEDIA_TYPES)
+    )
+    _PERIODICAL_ISSUE_MEDIA_TYPES: Final[frozenset[str]] = (
+        _BOOK_AND_AUDIOBOOK_MEDIA_TYPES | frozenset(MediaTypes.PERIODICAL_MEDIA_TYPES)
+    )
+
     def __init__(
         self,
         parse_publication: Callable[[dict[str, Any]], PublicationType],
@@ -393,31 +403,74 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
 
     @classmethod
     def _extract_supported_available_formats_from_link(
-        cls, link: opds2.Link
+        cls, link: opds2.Link, periodical_issue: bool
     ) -> list[tuple[str, str | None]]:
         """Extract information about content's media type and used DRM schema from the link.
 
         :param link: Link object
+        :param periodical_issue: Whether this link belongs to an issue of a
+            periodical. An issue is offered in media types a book is not, so a
+            link we pass over for a book is taken for an issue.
         :return: 2-tuple containing information about the content's media type and its DRM schema
         """
         if not link.properties.availability.available:
             cls.logger().info(f"Link unavailable. Skipping. {link.model_dump_json()}")
             return []
 
-        return [
-            (media_type, drm_scheme)
-            for media_type, drm_scheme in cls._extract_media_types_and_drm_scheme_from_link(
-                link
-            )
+        supported_media_types = (
+            cls._PERIODICAL_ISSUE_MEDIA_TYPES
+            if periodical_issue
+            else cls._BOOK_AND_AUDIOBOOK_MEDIA_TYPES
+        )
+
+        formats: list[tuple[str, str | None]] = []
+        for (
+            media_type,
+            drm_scheme,
+        ) in cls._extract_media_types_and_drm_scheme_from_link(link):
+            if media_type not in supported_media_types:
+                continue
             if (
-                media_type in MediaTypes.BOOK_MEDIA_TYPES
-                or media_type in MediaTypes.AUDIOBOOK_MEDIA_TYPES
-            )
-            and (
-                drm_scheme in DeliveryMechanism.KNOWN_DRM_TYPES
-                or drm_scheme is DeliveryMechanism.NO_DRM
-            )
-        ]
+                drm_scheme not in DeliveryMechanism.KNOWN_DRM_TYPES
+                and drm_scheme is not DeliveryMechanism.NO_DRM
+            ):
+                continue
+            if periodical_issue and media_type == MediaTypes.TEXT_HTML_MEDIA_TYPE:
+                if drm_scheme is not DeliveryMechanism.NO_DRM:
+                    # A reader opens a page; there is no file for a DRM
+                    # scheme to wrap. We have no way to offer this, so we
+                    # pass it over rather than store a mechanism no client
+                    # can open.
+                    continue
+                # An issue's web reader is the streaming reader a book is
+                # offered, which is the reader our clients know how to open.
+                # The feed names it by media type; we store it under that
+                # reader's own content type, so an issue and a book are
+                # offered the same thing. An issue is read, never listened
+                # to, so there is no Streaming Audio case here to match the
+                # one `_extract_odl_circulation_data` makes.
+                formats.append(
+                    (
+                        DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+                        DeliveryMechanism.STREAMING_DRM,
+                    )
+                )
+                continue
+            formats.append((media_type, drm_scheme))
+        return formats
+
+    @staticmethod
+    def _is_periodical_issue(publication: opds2.BasePublication) -> bool:
+        """Is this publication an issue of a periodical?
+
+        Read from the field `_extract_periodical_data` reads, so that the
+        serial an issue belongs to and the formats it is offered in are
+        decided the same way. Change one and change the other.
+
+        :param publication: Publication object
+        :return: Whether the publication is an issue of a serial
+        """
+        return publication.metadata.belongs_to.serial is not None
 
     @classmethod
     def _extract_medium(
@@ -666,11 +719,14 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         self,
         links: Sequence[opds2.Link],
         rights_uri: str,
+        periodical_issue: bool,
     ) -> list[FormatData]:
         """Find circulation formats in non open-access acquisition links.
 
-        :param ast_link_list: List of Link objects
+        :param links: List of Link objects
         :param rights_uri: Rights URI
+        :param periodical_issue: Whether these links belong to an issue of a
+            periodical
         :return: List of additional circulation formats found in non-open access links
         """
         formats = []
@@ -686,7 +742,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             for (
                 content_type,
                 drm_scheme,
-            ) in self._extract_supported_available_formats_from_link(link):
+            ) in self._extract_supported_available_formats_from_link(
+                link, periodical_issue
+            ):
                 if (
                     self._bearer_token_drm
                     and (
@@ -849,7 +907,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         else:
             license_status = LicensePoolStatus.REMOVED
 
-        formats = self._extract_opds2_formats(publication.links, rights_uri)
+        formats = self._extract_opds2_formats(
+            publication.links, rights_uri, self._is_periodical_issue(publication)
+        )
         links = [
             self._extract_link(link)
             for link in publication.links
@@ -953,6 +1013,9 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         belongs_to = publication.metadata.belongs_to
         serial = belongs_to.serial
         if serial is None:
+            # `_is_periodical_issue` asks this same question to decide the
+            # formats an issue is offered. Keep the two in step, so that a
+            # publication cannot be an issue for one and not the other.
             return None
 
         serial_type = belongs_to.serial_type

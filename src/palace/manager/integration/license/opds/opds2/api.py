@@ -18,7 +18,7 @@ from palace.manager.api.circulation.base import (
     SupportsReaping,
 )
 from palace.manager.api.circulation.exceptions import CannotFulfill
-from palace.manager.api.circulation.fulfillment import RedirectFulfillment
+from palace.manager.api.circulation.fulfillment import UrlFulfillment
 from palace.manager.integration.license.opds.base.api import BaseOPDSAPI
 from palace.manager.integration.license.opds.opds2.settings import (
     OPDS2APISettings,
@@ -255,8 +255,8 @@ class OPDS2API(
         self,
         patron: Patron,
         licensepool: LicensePool,
-        fulfillment: RedirectFulfillment,
-    ) -> RedirectFulfillment:
+        fulfillment: UrlFulfillment,
+    ) -> UrlFulfillment:
         templated = URITemplate(fulfillment.content_link)
         if "authentication_token" not in templated.variable_names:
             self.log.warning(
@@ -283,7 +283,7 @@ class OPDS2API(
         licensepool: LicensePool,
         delivery_mechanism: LicensePoolDeliveryMechanism,
         **kwargs: Unpack[BaseCirculationAPI.FulfillKwargs],
-    ) -> RedirectFulfillment:
+    ) -> UrlFulfillment:
         fulfillment = super().fulfill(
             patron, pin, licensepool, delivery_mechanism, **kwargs
         )

@@ -1824,7 +1824,7 @@ class DeliveryMechanism(Base, HasSessionCache):
         DeliveryMechanismTuple(MediaTypes.EPUB_MEDIA_TYPE, NO_DRM),
         DeliveryMechanismTuple(MediaTypes.EPUB_MEDIA_TYPE, ADOBE_DRM),
         DeliveryMechanismTuple(MediaTypes.EPUB_MEDIA_TYPE, LCP_DRM),
-        # PDF books
+        # PDF books, and the whole of an issue of a periodical
         DeliveryMechanismTuple(MediaTypes.PDF_MEDIA_TYPE, NO_DRM),
         # Various audiobook formats
         DeliveryMechanismTuple(None, FINDAWAY_DRM),

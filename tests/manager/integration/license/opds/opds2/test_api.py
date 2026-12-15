@@ -51,6 +51,9 @@ class Opds2ApiFixture:
 
         self.pool = MagicMock(spec=LicensePool)
         self.mechanism = MagicMock(spec=LicensePoolDeliveryMechanism)
+        # A file to hand over, not a reader to open. Say so, because a bare
+        # mock answers every question truthily and fulfillment asks this one.
+        self.mechanism.delivery_mechanism.is_streaming = False
         self.pool.available_delivery_mechanisms = [self.mechanism]
         self.pool.data_source = self.data_source
         self.mechanism.resource.representation.public_url = (

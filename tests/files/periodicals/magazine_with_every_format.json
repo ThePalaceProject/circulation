@@ -1,0 +1,63 @@
+{
+  "metadata": {
+    "title": "Magazine issue offered in every format"
+  },
+  "links": [
+    {
+      "rel": "self",
+      "href": "https://feed.example.com/publications",
+      "type": "application/opds+json"
+    }
+  ],
+  "publications": [
+    {
+      "metadata": {
+        "@type": "https://schema.org/PublicationIssue",
+        "identifier": "urn:uuid:3c7d5e21-8b4f-4a06-9d12-7e5b1a0c4f88",
+        "title": "December 2026",
+        "sortAs": "2026-12",
+        "language": "en",
+        "publisher": "Example Publishing Co.",
+        "published": "2026-12-01",
+        "belongsTo": {
+          "magazine": {
+            "name": "Example Science Monthly",
+            "sortAs": "Example Science Monthly",
+            "identifier": "urn:issn:1234-5679",
+            "position": 12
+          },
+          "volume": {
+            "name": "2026",
+            "position": 2026
+          }
+        }
+      },
+      "links": [
+        {
+          "rel": "http://opds-spec.org/acquisition",
+          "href": "https://feed.example.com/issues/3c7d5e21/manifest.json{?authentication_token}",
+          "type": "application/webpub+json",
+          "templated": true
+        },
+        {
+          "rel": "http://opds-spec.org/acquisition",
+          "href": "https://feed.example.com/issues/3c7d5e21/issue.pdf",
+          "type": "application/pdf"
+        },
+        {
+          "rel": "http://opds-spec.org/acquisition",
+          "href": "https://reader.example.com/issues/3c7d5e21",
+          "type": "text/html"
+        }
+      ],
+      "images": [
+        {
+          "href": "https://cdn.example.com/covers/3c7d5e21.jpg",
+          "type": "image/jpeg",
+          "width": 1400,
+          "height": 1867
+        }
+      ]
+    }
+  ]
+}

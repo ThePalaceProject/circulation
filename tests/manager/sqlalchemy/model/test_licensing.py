@@ -188,6 +188,26 @@ class TestDeliveryMechanism:
         assert True == is_new
         assert False == mechanism.default_client_can_fulfill
 
+    def test_web_reader_is_not_default_fulfillable(
+        self,
+        test_delivery_mechanism_fixture: TestDeliveryMechanismFixture,
+    ) -> None:
+        """The web reader an issue of a periodical is offered is not fulfillable.
+
+        It is the streaming reader a book is offered, and that reader is
+        kept out of `LicensePool.deliverable`, which is how an entry on an
+        external list is matched to a pool. The whole issue as one PDF is a
+        format we do fulfill, covered by `test_default_fulfillable`.
+        """
+        session = test_delivery_mechanism_fixture.transaction.session
+
+        streaming_reader, _ = DeliveryMechanism.lookup(
+            session,
+            DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+            DeliveryMechanism.STREAMING_DRM,
+        )
+        assert streaming_reader.default_client_can_fulfill is False
+
     def test_association_with_licensepool(
         self, test_delivery_mechanism_fixture: TestDeliveryMechanismFixture
     ):
@@ -330,6 +350,23 @@ class TestDeliveryMechanism:
         assert DeliveryMechanism.sort(
             [unknown_drm_2, adobe_drm, unknown_drm_1, no_drm]
         ) == [no_drm, adobe_drm, unknown_drm_2, unknown_drm_1]
+
+        # The two formats an issue of a periodical is offered in sort the
+        # way an issue is meant to be read: the whole issue as one PDF, then
+        # the web reader.
+        issue_pdf = create_lpdm(MediaTypes.PDF_MEDIA_TYPE, DeliveryMechanism.NO_DRM)
+        web_reader = create_lpdm(
+            DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+            DeliveryMechanism.STREAMING_DRM,
+        )
+        assert DeliveryMechanism.sort([web_reader, issue_pdf]) == [
+            issue_pdf,
+            web_reader,
+        ]
+
+        # A book sorts the way a book sorts: an EPUB with no DRM comes
+        # before the same book as a PDF.
+        assert DeliveryMechanism.sort([issue_pdf, no_drm]) == [no_drm, issue_pdf]
 
     def test_as_tuple(self) -> None:
         content_type = Representation.EPUB_MEDIA_TYPE

@@ -13,7 +13,11 @@ from palace.manager.api.circulation.exceptions import (
     FormatNotAvailable,
     NotOnHold,
 )
-from palace.manager.api.circulation.fulfillment import RedirectFulfillment
+from palace.manager.api.circulation.fulfillment import (
+    RedirectFulfillment,
+    StreamingFulfillment,
+    UrlFulfillment,
+)
 from palace.manager.integration.license.opds.opds1.settings import (
     OPDSImporterLibrarySettings,
     OPDSImporterSettings,
@@ -80,8 +84,8 @@ class BaseOPDSAPI[
         pass
 
     def fulfill_saml_wayfless(
-        self, template: str, patron: Patron, fulfillment: RedirectFulfillment
-    ) -> RedirectFulfillment:
+        self, template: str, patron: Patron, fulfillment: UrlFulfillment
+    ) -> UrlFulfillment:
         self.log.debug(f"WAYFless acquisition link template: {template}")
 
         db = Session.object_session(patron)
@@ -129,7 +133,7 @@ class BaseOPDSAPI[
         licensepool: LicensePool,
         delivery_mechanism: LicensePoolDeliveryMechanism,
         **kwargs: Unpack[BaseCirculationAPI.FulfillKwargs],
-    ) -> RedirectFulfillment:
+    ) -> UrlFulfillment:
         requested_mechanism = delivery_mechanism.delivery_mechanism
         rep = None
         for lpdm in licensepool.available_delivery_mechanisms:
@@ -155,10 +159,21 @@ class BaseOPDSAPI[
         content_link = rep.public_url
         media_type = rep.media_type
 
-        fulfillment_strategy = RedirectFulfillment(
-            content_link=content_link,
-            content_type=media_type,
-        )
+        fulfillment_strategy: UrlFulfillment
+        if requested_mechanism.is_streaming:
+            # A streaming mechanism is fulfilled with an OPDS entry holding
+            # the reader's link. That is what the feed tells the client to
+            # expect of it, because a streaming mechanism is given an OPDS
+            # entry indirection there, and a redirect would not match.
+            fulfillment_strategy = StreamingFulfillment(
+                content_link=content_link,
+                content_type=media_type,
+            )
+        else:
+            fulfillment_strategy = RedirectFulfillment(
+                content_link=content_link,
+                content_type=media_type,
+            )
 
         if self.saml_wayfless_url_template:
             fulfillment_strategy = self.fulfill_saml_wayfless(
