@@ -204,3 +204,30 @@ class StreamingFulfillment(UrlFulfillment):
         if isinstance(result, ProblemDetail):
             raise ProblemDetailException(result)
         return result
+
+
+def url_fulfillment(
+    delivery_mechanism: DeliveryMechanism,
+    content_link: str,
+    content_type: str | None,
+) -> UrlFulfillment:
+    """Choose how a link at a delivery mechanism is handed to the client.
+
+    A reader is handed back as an OPDS entry, because the feed gives a
+    streaming mechanism an OPDS entry indirection and a redirect would not
+    match what was advertised. Everything else is a redirect to the file.
+
+    :param delivery_mechanism: The mechanism the client asked to be fulfilled in.
+    :param content_link: Where the content or the reader lives.
+    :param content_type: The media type of the content, if it is known.
+    :return: A redirect, or an OPDS entry for a streaming mechanism.
+    """
+    if delivery_mechanism.is_streaming:
+        return StreamingFulfillment(
+            content_link=content_link,
+            content_type=content_type,
+        )
+    return RedirectFulfillment(
+        content_link=content_link,
+        content_type=content_type,
+    )

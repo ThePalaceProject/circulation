@@ -5,6 +5,7 @@ import datetime
 import re
 from collections import OrderedDict
 from enum import Enum
+from typing import Final
 
 from bidict import frozenbidict
 
@@ -347,6 +348,20 @@ class MediaTypes:
         MOBI_MEDIA_TYPE,
         AMAZON_KF8_MEDIA_TYPE,
     ]
+
+    # The media types we take an issue of a periodical in: the whole issue
+    # as one PDF, and a web reader. A book comes as a PDF too, so this and
+    # BOOK_MEDIA_TYPES share that entry. The web reader is stored under the
+    # streaming reader's own content type rather than this one; see
+    # `DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE`.
+    #
+    # A feed also offers an issue as a manifest with a reading order
+    # (application/webpub+json). It is left out because no client reads one:
+    # storing it would put a format in the feed that every client hides.
+    PERIODICAL_MEDIA_TYPES: Final[tuple[str, ...]] = (
+        PDF_MEDIA_TYPE,
+        TEXT_HTML_MEDIA_TYPE,
+    )
 
     # These media types are in the order we would prefer to use them.
     # e.g. all else being equal, we would prefer a PNG to a JPEG.

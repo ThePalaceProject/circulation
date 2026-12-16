@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections.abc import Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -73,13 +74,16 @@ class ODLExtractorTestFixture:
             links=self.license_links(),
         )
 
-    def publication(self, license: License) -> Publication:
+    def publication(
+        self, license: License, belongs_to: rwpm.BelongsTo | None = None
+    ) -> Publication:
         """Create a Publication with the given license."""
         return Publication(
             metadata=opds2.PublicationMetadata(
                 type="http://schema.org/Book",
                 identifier=self.publication_identifier,
                 title="Test Book",
+                belongs_to=belongs_to or rwpm.BelongsTo(),
             ),
             images=[
                 opds2.Link(
@@ -96,8 +100,14 @@ class ODLExtractorTestFixture:
         type: str = "http://schema.org/Book",
         title: str = "Test Book",
         belongs_to: rwpm.BelongsTo | None = None,
+        media_types: Sequence[str] | None = None,
     ) -> opds2.Publication:
-        """Create a plain OPDS 2.0 Publication, with no ODL licenses."""
+        """Create a plain OPDS 2.0 Publication, with no ODL licenses.
+
+        :param media_types: One acquisition link is made for each of these.
+        """
+        if media_types is None:
+            media_types = [MediaTypes.EPUB_MEDIA_TYPE]
         return opds2.Publication(
             metadata=opds2.PublicationMetadata(
                 type=type,
@@ -114,10 +124,24 @@ class ODLExtractorTestFixture:
             links=[
                 opds2.Link(
                     rel=opds2.AcquisitionLinkRelations.borrow,
-                    href="http://example.org/borrow",
-                    type="application/webpub+json",
+                    href=f"http://example.org/borrow/{index}",
+                    type=media_type,
                 )
+                for index, media_type in enumerate(media_types)
             ],
+        )
+
+    def periodical_issue(
+        self, media_types: Sequence[str] | None = None
+    ) -> opds2.Publication:
+        """Create an OPDS 2.0 publication that is an issue of a magazine."""
+        return self.opds2_publication(
+            type="https://schema.org/PublicationIssue",
+            title="November 2026",
+            belongs_to=rwpm.BelongsTo(
+                magazine=rwpm.SerialReference(name="Example Science Monthly")
+            ),
+            media_types=media_types,
         )
 
     def extractor(
@@ -348,6 +372,41 @@ class TestOPDS2WithODLExtractor:
         [format_data] = circulation_data.formats
         assert format_data.content_type == expected_content_type
         assert format_data.drm_scheme == expected_drm
+
+    def test__extract_odl_circulation_data_issue_web_reader(
+        self, odl_extractor_fixture: ODLExtractorTestFixture
+    ) -> None:
+        """An ODL issue is offered the reader a book is offered.
+
+        Belonging to a serial changes nothing here. An issue and a book are
+        both given the streaming reader, so a magazine is offered the same
+        thing whether its feed carries ODL licenses or not, and a client that
+        can open one can open the other.
+        """
+        license_format = MediaTypes.TEXT_HTML_MEDIA_TYPE
+        odl_license = odl_extractor_fixture.license(license_format)
+        publication = odl_extractor_fixture.publication(
+            odl_license,
+            belongs_to=rwpm.BelongsTo(
+                magazine=rwpm.SerialReference(name="Example Science Monthly")
+            ),
+        )
+        extractor = odl_extractor_fixture.extractor()
+
+        circulation_data = extractor._extract_odl_circulation_data(
+            publication=publication,
+            license_info_documents={
+                odl_extractor_fixture.license_identifier: odl_extractor_fixture.license_info(
+                    license_format
+                )
+            },
+            identifier=odl_extractor_fixture.identifier_data(),
+            medium=EditionConstants.BOOK_MEDIUM,
+        )
+
+        [format_data] = circulation_data.formats
+        assert format_data.content_type == DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE
+        assert format_data.drm_scheme == DeliveryMechanism.STREAMING_DRM
 
     @pytest.mark.parametrize(
         "medium, license_format, skipped_formats",
@@ -664,6 +723,212 @@ class TestOPDS2WithODLExtractor:
             )
             is None
         )
+
+    @pytest.mark.parametrize(
+        "media_type, expected_content_type, expected_drm",
+        [
+            pytest.param(
+                MediaTypes.PDF_MEDIA_TYPE,
+                MediaTypes.PDF_MEDIA_TYPE,
+                DeliveryMechanism.NO_DRM,
+                id="whole-issue-pdf",
+            ),
+            # A feed names the web reader by media type. We store it as the
+            # streaming reader a book is offered, which is the reader our
+            # clients already know how to open.
+            pytest.param(
+                MediaTypes.TEXT_HTML_MEDIA_TYPE,
+                DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+                DeliveryMechanism.STREAMING_DRM,
+                id="web-reader",
+            ),
+        ],
+    )
+    def test_publication_bibliographic_issue_delivery_mechanisms(
+        self,
+        odl_extractor_fixture: ODLExtractorTestFixture,
+        media_type: str,
+        expected_content_type: str,
+        expected_drm: str | None,
+    ) -> None:
+        """Each format an issue of a periodical is offered in reaches the pool."""
+        publication = odl_extractor_fixture.periodical_issue([media_type])
+        extractor = odl_extractor_fixture.extractor()
+
+        bibliographic = extractor.publication_bibliographic(
+            identifier=odl_extractor_fixture.identifier_data(),
+            publication=publication,
+        )
+
+        assert bibliographic.circulation is not None
+        [format_data] = bibliographic.circulation.formats
+        assert format_data.content_type == expected_content_type
+        assert format_data.drm_scheme == expected_drm
+
+    def test_publication_bibliographic_issue_offers_every_format(
+        self, odl_extractor_fixture: ODLExtractorTestFixture
+    ) -> None:
+        """An issue offered in more than one format keeps all of them."""
+        publication = odl_extractor_fixture.periodical_issue(
+            [
+                MediaTypes.PDF_MEDIA_TYPE,
+                MediaTypes.TEXT_HTML_MEDIA_TYPE,
+            ]
+        )
+        extractor = odl_extractor_fixture.extractor()
+
+        bibliographic = extractor.publication_bibliographic(
+            identifier=odl_extractor_fixture.identifier_data(),
+            publication=publication,
+        )
+
+        assert bibliographic.circulation is not None
+        assert {
+            (format_data.content_type, format_data.drm_scheme)
+            for format_data in bibliographic.circulation.formats
+        } == {
+            (MediaTypes.PDF_MEDIA_TYPE, DeliveryMechanism.NO_DRM),
+            (
+                DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+                DeliveryMechanism.STREAMING_DRM,
+            ),
+        }
+
+    def test_publication_bibliographic_issue_manifest_is_passed_over(
+        self, odl_extractor_fixture: ODLExtractorTestFixture
+    ) -> None:
+        """An issue offered as a manifest with a reading order gets no mechanism.
+
+        No client reads `application/webpub+json`, so a mechanism for one
+        would put a format in the feed that every client hides. The issue
+        here is offered a format we do take as well, so what the manifest
+        gets is the question the test answers.
+        """
+        publication = odl_extractor_fixture.periodical_issue(
+            ["application/webpub+json", MediaTypes.PDF_MEDIA_TYPE]
+        )
+        extractor = odl_extractor_fixture.extractor()
+
+        bibliographic = extractor.publication_bibliographic(
+            identifier=odl_extractor_fixture.identifier_data(),
+            publication=publication,
+        )
+
+        assert bibliographic.circulation is not None
+        assert {
+            (format_data.content_type, format_data.drm_scheme)
+            for format_data in bibliographic.circulation.formats
+        } == {(MediaTypes.PDF_MEDIA_TYPE, DeliveryMechanism.NO_DRM)}
+
+    def test_publication_bibliographic_formats_from_feed(
+        self,
+        odl_extractor_fixture: ODLExtractorTestFixture,
+        periodical_files_fixture: PeriodicalFilesFixture,
+    ) -> None:
+        """A feed offering an issue every format reaches the pool with two.
+
+        The whole issue as one PDF and the web reader both come through, and
+        the manifest with a reading order does not, because no client reads
+        one. This drives a feed through the parser rather than building a
+        publication by hand, so the acquisition links a vendor writes are
+        the ones under test.
+        """
+        feed = PublicationFeedNoValidation.model_validate_json(
+            periodical_files_fixture.sample_data("magazine_with_every_format.json")
+        )
+        publication = opds2.Publication.model_validate(feed.publications[0])
+        extractor = odl_extractor_fixture.extractor()
+
+        bibliographic = extractor.publication_bibliographic(
+            identifier=IdentifierData.parse_urn(publication.metadata.identifier),
+            publication=publication,
+        )
+
+        assert bibliographic.circulation is not None
+        formats = {
+            format_data.content_type: format_data
+            for format_data in bibliographic.circulation.formats
+        }
+        assert set(formats) == {
+            MediaTypes.PDF_MEDIA_TYPE,
+            DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+        }
+        assert (
+            formats[DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE].drm_scheme
+            == DeliveryMechanism.STREAMING_DRM
+        )
+
+        # Each format keeps the link the feed gave it, so the reader opens
+        # the reader and the PDF downloads the issue.
+        reader_link = formats[DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE].link
+        assert reader_link is not None
+        assert reader_link.href == "https://reader.example.com/issues/3c7d5e21"
+        pdf_link = formats[MediaTypes.PDF_MEDIA_TYPE].link
+        assert pdf_link is not None
+        assert pdf_link.href == "https://feed.example.com/issues/3c7d5e21/issue.pdf"
+
+    def test__extract_supported_available_formats_from_link_web_reader_with_drm(
+        self,
+    ) -> None:
+        """A web reader wrapped in DRM is passed over.
+
+        A reader opens a page, so there is no file for a DRM scheme to wrap.
+        An issue takes the reader only from a link that asks for no DRM,
+        rather than storing a mechanism no client could open.
+        """
+        link = Link(
+            rel=opds2.AcquisitionLinkRelations.borrow,
+            href="http://example.org/borrow/0",
+            type=DeliveryMechanism.ADOBE_DRM,
+            properties=opds2.LinkProperties(
+                indirect_acquisition=[
+                    opds2.AcquisitionObject(type=MediaTypes.TEXT_HTML_MEDIA_TYPE)
+                ]
+            ),
+        )
+
+        # The link does name a web reader, so it is the DRM that rules it out.
+        assert OPDS2WithODLExtractor._extract_media_types_and_drm_scheme_from_link(
+            link
+        ) == [(MediaTypes.TEXT_HTML_MEDIA_TYPE, DeliveryMechanism.ADOBE_DRM)]
+
+        assert (
+            OPDS2WithODLExtractor._extract_supported_available_formats_from_link(
+                link, periodical_issue=True
+            )
+            == []
+        )
+
+    def test_publication_bibliographic_book_formats_are_unchanged(
+        self, odl_extractor_fixture: ODLExtractorTestFixture
+    ) -> None:
+        """A book is offered in the formats a book was always offered in.
+
+        A web reader is read for an issue alone, so a book offered one is
+        offered nothing for it.
+        """
+        publication = odl_extractor_fixture.opds2_publication(
+            media_types=[
+                MediaTypes.PDF_MEDIA_TYPE,
+                MediaTypes.TEXT_HTML_MEDIA_TYPE,
+                MediaTypes.EPUB_MEDIA_TYPE,
+            ]
+        )
+        extractor = odl_extractor_fixture.extractor()
+
+        bibliographic = extractor.publication_bibliographic(
+            identifier=odl_extractor_fixture.identifier_data(),
+            publication=publication,
+        )
+
+        assert bibliographic.circulation is not None
+        assert {
+            (format_data.content_type, format_data.drm_scheme)
+            for format_data in bibliographic.circulation.formats
+        } == {
+            (MediaTypes.PDF_MEDIA_TYPE, DeliveryMechanism.NO_DRM),
+            (MediaTypes.EPUB_MEDIA_TYPE, DeliveryMechanism.NO_DRM),
+        }
 
     def test__extract_periodical_data_dated_issue(
         self, odl_extractor_fixture: ODLExtractorTestFixture

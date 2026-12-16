@@ -10,9 +10,13 @@ from palace.manager.api.circulation.exceptions import (
     FormatNotAvailable,
     NotOnHold,
 )
-from palace.manager.api.circulation.fulfillment import RedirectFulfillment
+from palace.manager.api.circulation.fulfillment import (
+    RedirectFulfillment,
+    StreamingFulfillment,
+)
 from palace.manager.celery.tasks import opds1
 from palace.manager.integration.license.opds.opds1.api import OPDSAPI
+from palace.manager.sqlalchemy.constants import MediaTypes
 from palace.manager.sqlalchemy.model.licensing import (
     DeliveryMechanism,
     LicensePool,
@@ -94,22 +98,38 @@ class TestOPDSAPI:
         assert isinstance(loan, LoanInfo)
         assert loan.collection_id == opds_api_fixture.mock_licensepool.collection_id
 
-    def test_can_fulfill_without_loan(self, opds_api_fixture: OPDSAPIFixture) -> None:
-        # This should always return True.
+    @pytest.mark.parametrize(
+        "is_streaming, expected",
+        [
+            # A redirect points at a URL, which anyone can follow.
+            pytest.param(False, True, id="a-file-needs-no-loan"),
+            # A reader is handed back as an OPDS entry built around a Loan,
+            # so there is nothing to give a patron who has none.
+            pytest.param(True, False, id="a-reader-needs-one"),
+        ],
+    )
+    def test_can_fulfill_without_loan(
+        self, opds_api_fixture: OPDSAPIFixture, is_streaming: bool, expected: bool
+    ) -> None:
         mock_lpdm = MagicMock(spec=LicensePoolDeliveryMechanism)
+        mock_lpdm.delivery_mechanism = MagicMock(spec=DeliveryMechanism)
+        mock_lpdm.delivery_mechanism.is_streaming = is_streaming
         assert (
             opds_api_fixture.api.can_fulfill_without_loan(
                 opds_api_fixture.mock_patron,
                 opds_api_fixture.mock_licensepool,
                 mock_lpdm,
             )
-            is True
+            is expected
         )
 
     def test_fulfill(self, opds_api_fixture: OPDSAPIFixture) -> None:
         # We only fulfill if the requested format matches an available format
         # for the license pool.
         mock_mechanism = MagicMock(spec=DeliveryMechanism)
+        # A file to hand over, not a reader to open. Say so, because a bare
+        # mock answers every question truthily and fulfillment asks this one.
+        mock_mechanism.is_streaming = False
         mock_lpdm = MagicMock(spec=LicensePoolDeliveryMechanism)
         mock_lpdm.delivery_mechanism = mock_mechanism
 
@@ -192,6 +212,38 @@ class TestOPDSAPI:
         assert isinstance(fulfillment, RedirectFulfillment)
         assert fulfillment.content_link == mock_lpdm.resource.representation.public_url
         assert fulfillment.content_type == mock_lpdm.resource.representation.media_type
+
+    def test_fulfill_streaming(self, opds_api_fixture: OPDSAPIFixture) -> None:
+        """A reader is fulfilled with an OPDS entry, not a redirect.
+
+        The feed gives a streaming mechanism an OPDS entry indirection, so
+        the client is told to fetch an entry and read the reader's link out
+        of it. Handing back a redirect would not match what was advertised.
+        """
+        mock_mechanism = MagicMock(spec=DeliveryMechanism)
+        mock_mechanism.is_streaming = True
+        mock_lpdm = MagicMock(spec=LicensePoolDeliveryMechanism)
+        mock_lpdm.delivery_mechanism = mock_mechanism
+        mock_lpdm.resource.representation = MagicMock(spec=Representation)
+        mock_lpdm.resource.representation.public_url = "http://foo.com/reader"
+        mock_lpdm.resource.representation.media_type = MediaTypes.TEXT_HTML_MEDIA_TYPE
+        opds_api_fixture.mock_licensepool.available_delivery_mechanisms = [mock_lpdm]
+
+        fulfillment = opds_api_fixture.api.fulfill(
+            opds_api_fixture.mock_patron,
+            opds_api_fixture.mock_pin,
+            opds_api_fixture.mock_licensepool,
+            mock_lpdm,
+        )
+
+        assert isinstance(fulfillment, StreamingFulfillment)
+        assert fulfillment.content_link == "http://foo.com/reader"
+        # The reader's media type picks up the streaming profile, which is
+        # how the client tells a reader from a file of the same media type.
+        assert (
+            fulfillment.content_type
+            == MediaTypes.TEXT_HTML_MEDIA_TYPE + DeliveryMechanism.STREAMING_PROFILE
+        )
 
     def test_import_task(self) -> None:
         collection_id = MagicMock()

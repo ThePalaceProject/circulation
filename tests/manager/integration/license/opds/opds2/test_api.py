@@ -7,7 +7,11 @@ import pytest
 from palace.util.datetime_helpers import utc_now
 
 from palace.manager.api.circulation.exceptions import CannotFulfill
-from palace.manager.api.circulation.fulfillment import Fulfillment, RedirectFulfillment
+from palace.manager.api.circulation.fulfillment import (
+    Fulfillment,
+    RedirectFulfillment,
+    StreamingFulfillment,
+)
 from palace.manager.celery.tasks import opds2 as opds2_celery
 from palace.manager.integration.license.opds.opds2.api import OPDS2API
 from palace.manager.integration.license.opds.requests import (
@@ -20,9 +24,11 @@ from palace.manager.integration.patron_auth.saml.metadata.model import (
     SAMLAttributeType,
     SAMLSubject,
 )
+from palace.manager.sqlalchemy.constants import MediaTypes
 from palace.manager.sqlalchemy.model.collection import Collection
 from palace.manager.sqlalchemy.model.datasource import DataSource
 from palace.manager.sqlalchemy.model.licensing import (
+    DeliveryMechanism,
     LicensePool,
     LicensePoolDeliveryMechanism,
 )
@@ -51,6 +57,9 @@ class Opds2ApiFixture:
 
         self.pool = MagicMock(spec=LicensePool)
         self.mechanism = MagicMock(spec=LicensePoolDeliveryMechanism)
+        # A file to hand over, not a reader to open. Say so, because a bare
+        # mock answers every question truthily and fulfillment asks this one.
+        self.mechanism.delivery_mechanism.is_streaming = False
         self.pool.available_delivery_mechanisms = [self.mechanism]
         self.pool.data_source = self.data_source
         self.mechanism.resource.representation.public_url = (
@@ -108,6 +117,34 @@ class TestOpds2Api:
         assert (
             fulfillment.content_link
             == "http://example.org/11234/fulfill?authentication_token=plaintext-auth-token"
+        )
+
+    def test_token_fulfill_web_reader(self, opds2_api_fixture: Opds2ApiFixture):
+        """An issue's web reader gets its token resolved like anything else.
+
+        Token auth rewrites the link on whatever fulfillment it is given. A
+        reader is handed back as an OPDS entry rather than a redirect, so
+        this checks that it keeps that form while its token is resolved. The
+        feed advertises the entry, and a redirect would not match it.
+        """
+        opds2_api_fixture.queue_default_auth_token_response()
+        opds2_api_fixture.mechanism.delivery_mechanism.is_streaming = True
+        representation = opds2_api_fixture.mechanism.resource.representation
+        representation.public_url = (
+            "http://reader.example.com/issues/3c7d5e21{?authentication_token}"
+        )
+        representation.media_type = MediaTypes.TEXT_HTML_MEDIA_TYPE
+
+        fulfillment = opds2_api_fixture.fulfill()
+
+        assert isinstance(fulfillment, StreamingFulfillment)
+        assert (
+            fulfillment.content_link
+            == "http://reader.example.com/issues/3c7d5e21?authentication_token=plaintext-auth-token"
+        )
+        assert (
+            fulfillment.content_type
+            == MediaTypes.TEXT_HTML_MEDIA_TYPE + DeliveryMechanism.STREAMING_PROFILE
         )
 
     def test_token_fulfill_400_response(self, opds2_api_fixture: Opds2ApiFixture):

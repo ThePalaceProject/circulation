@@ -1202,6 +1202,49 @@ class TestOPDS2WithODLApi:
         assert fulfillment.content_link is not None
         assert fulfillment.content_type == lpdm.delivery_mechanism.content_type
 
+    def test_fulfill_unlimited_access_streaming(
+        self,
+        opds2_with_odl_api_fixture: OPDS2WithODLApiFixture,
+        db: DatabaseTransactionFixture,
+    ) -> None:
+        """An unlimited pool's web reader is fulfilled with an OPDS entry.
+
+        A publication an ODL feed carries no licenses for makes an unlimited
+        pool, which fulfills without reading a license document. The feed
+        gives a streaming mechanism an OPDS entry indirection, so a redirect
+        would not match what the client was told to expect.
+        """
+        pool = db.licensepool(
+            None,
+            unlimited_access=True,
+            collection=opds2_with_odl_api_fixture.collection,
+        )
+        url = "http://reader.example.com/" + db.fresh_str()
+        link, _ = pool.identifier.add_link(
+            Hyperlink.GENERIC_OPDS_ACQUISITION,
+            url,
+            pool.data_source,
+            MediaTypes.TEXT_HTML_MEDIA_TYPE,
+        )
+        lpdm = pool.set_delivery_mechanism(
+            DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+            DeliveryMechanism.STREAMING_DRM,
+            RightsStatus.IN_COPYRIGHT,
+            link.resource,
+        )
+        pool.loan_to(opds2_with_odl_api_fixture.patron)
+
+        fulfillment = opds2_with_odl_api_fixture.api.fulfill(
+            opds2_with_odl_api_fixture.patron, "pin", pool, lpdm
+        )
+
+        assert isinstance(fulfillment, StreamingFulfillment)
+        assert fulfillment.content_link == url
+        assert (
+            fulfillment.content_type
+            == MediaTypes.TEXT_HTML_MEDIA_TYPE + DeliveryMechanism.STREAMING_PROFILE
+        )
+
     @freeze_time()
     def test_fulfill_bearer_token(
         self,
