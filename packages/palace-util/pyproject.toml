@@ -5,7 +5,7 @@ requires = ["hatchling"]
 [project]
 authors = [{name = "The Palace Project", email = "info@thepalaceproject.org"}]
 dependencies = [
-    "python-dateutil>=2.8,<3",
+    "python-dateutil>=2.8,<5",
 ]
 description = "Shared utilities for Palace Project packages."
 dynamic = ["version"]

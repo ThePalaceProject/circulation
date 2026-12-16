@@ -87,7 +87,7 @@ dependencies = [
     "pymarc==5.4.1",
     "pyOpenSSL>=26.0.0,<27",
     "pyspellchecker==0.9.1",
-    "python-dateutil==2.9.0.post0",
+    "python-dateutil==4.0.0",
     "python3-saml>=1.16,<2",  # python-saml is required for SAML authentication
     "pyyaml>=6.0,<7",
     "redis>=6.4.0,<9",
