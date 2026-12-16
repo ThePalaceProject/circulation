@@ -31,7 +31,7 @@ from palace.manager.data_layer.subject import SubjectData
 from palace.manager.integration.license.opds.odl.extractor import (
     OPDS2WithODLExtractor,
 )
-from palace.manager.sqlalchemy.constants import DataSourceConstants
+from palace.manager.sqlalchemy.constants import DataSourceConstants, MediaTypes
 from palace.manager.sqlalchemy.model.classification import Subject
 from palace.manager.sqlalchemy.model.contributor import Contributor
 from palace.manager.sqlalchemy.model.datasource import DataSource
@@ -1925,6 +1925,38 @@ class TestBibliographicData:
 
         assert edition.periodical_id == first.id
         assert db.session.query(Periodical).count() == 2
+
+    def test_apply_gives_an_issue_its_delivery_mechanisms(
+        self,
+        db: DatabaseTransactionFixture,
+        periodical_files_fixture: PeriodicalFilesFixture,
+    ) -> None:
+        """An imported issue reaches the database with a mechanism per format.
+
+        The extractor decides which formats a feed offers an issue in. This
+        is the other half of the trip: applying them to a collection makes
+        the rows a patron is offered the issue through.
+        """
+        bibliographic = _issue_from_feed(
+            periodical_files_fixture, "magazine_with_every_format.json"
+        )
+        edition, _ = bibliographic.edition(db.session)
+        collection = db.collection()
+
+        bibliographic.apply(db.session, edition, collection)
+        db.session.flush()
+
+        [pool] = edition.primary_identifier.licensed_through
+        assert {
+            (lpdm.delivery_mechanism.content_type, lpdm.delivery_mechanism.drm_scheme)
+            for lpdm in pool.delivery_mechanisms
+        } == {
+            (MediaTypes.PDF_MEDIA_TYPE, DeliveryMechanism.NO_DRM),
+            (
+                DeliveryMechanism.STREAMING_TEXT_CONTENT_TYPE,
+                DeliveryMechanism.STREAMING_DRM,
+            ),
+        }
 
     def test_apply_is_idempotent(
         self,
