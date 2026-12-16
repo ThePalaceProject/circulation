@@ -45,6 +45,7 @@ from palace.manager.api.circulation.fulfillment import (
     RedirectFulfillment,
     StreamingFulfillment,
     UrlFulfillment,
+    url_fulfillment,
 )
 from palace.manager.api.lcp.hash import Hasher, HasherFactory
 from palace.manager.core.lcp.credential import LCPCredentialFactory
@@ -542,14 +543,15 @@ class OPDS2WithODLApi(
         self, loan: Loan, delivery_mechanism: LicensePoolDeliveryMechanism
     ) -> Fulfillment:
         licensepool = loan.license_pool
+        requested_mechanism = delivery_mechanism.delivery_mechanism
         resource = self._get_resource_for_delivery_mechanism(
-            delivery_mechanism.delivery_mechanism, licensepool
+            requested_mechanism, licensepool
         )
         if resource.representation is None:
             raise FormatNotAvailable()
         content_link = resource.representation.public_url
         content_type = resource.representation.media_type
-        return RedirectFulfillment(content_link, content_type)
+        return url_fulfillment(requested_mechanism, content_link, content_type)
 
     def _license_fulfill(
         self, loan: Loan, delivery_mechanism: LicensePoolDeliveryMechanism

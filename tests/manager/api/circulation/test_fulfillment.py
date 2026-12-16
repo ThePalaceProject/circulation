@@ -10,6 +10,7 @@ from palace.manager.api.circulation.fulfillment import (
     FetchFulfillment,
     RedirectFulfillment,
     StreamingFulfillment,
+    url_fulfillment,
 )
 from palace.manager.sqlalchemy.model.licensing import DeliveryMechanism
 from palace.manager.util.http.exception import BadResponseException
@@ -250,3 +251,41 @@ class TestStreamingFulfillment:
             fulfillment.__repr__()
             == f"<StreamingFulfillment: content_link: http://streaming.reader, content_type: {expected_content_type}>"
         )
+
+
+class TestUrlFulfillment:
+    @pytest.mark.parametrize(
+        "is_streaming, expected_cls, expected_content_type",
+        [
+            pytest.param(
+                False,
+                RedirectFulfillment,
+                "application/pdf",
+                id="a-file-redirects",
+            ),
+            pytest.param(
+                True,
+                StreamingFulfillment,
+                "text/html" + DeliveryMechanism.STREAMING_PROFILE,
+                id="a-reader-gets-an-opds-entry",
+            ),
+        ],
+    )
+    def test_url_fulfillment(
+        self,
+        is_streaming: bool,
+        expected_cls: type,
+        expected_content_type: str,
+    ) -> None:
+        """A reader is handed back as an OPDS entry, a file as a redirect."""
+        mechanism = MagicMock(spec=DeliveryMechanism)
+        mechanism.is_streaming = is_streaming
+        content_type = "text/html" if is_streaming else "application/pdf"
+
+        fulfillment = url_fulfillment(
+            mechanism, "http://example.org/content", content_type
+        )
+
+        assert isinstance(fulfillment, expected_cls)
+        assert fulfillment.content_link == "http://example.org/content"
+        assert fulfillment.content_type == expected_content_type

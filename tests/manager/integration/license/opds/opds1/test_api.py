@@ -98,16 +98,29 @@ class TestOPDSAPI:
         assert isinstance(loan, LoanInfo)
         assert loan.collection_id == opds_api_fixture.mock_licensepool.collection_id
 
-    def test_can_fulfill_without_loan(self, opds_api_fixture: OPDSAPIFixture) -> None:
-        # This should always return True.
+    @pytest.mark.parametrize(
+        "is_streaming, expected",
+        [
+            # A redirect points at a URL, which anyone can follow.
+            pytest.param(False, True, id="a-file-needs-no-loan"),
+            # A reader is handed back as an OPDS entry built around a Loan,
+            # so there is nothing to give a patron who has none.
+            pytest.param(True, False, id="a-reader-needs-one"),
+        ],
+    )
+    def test_can_fulfill_without_loan(
+        self, opds_api_fixture: OPDSAPIFixture, is_streaming: bool, expected: bool
+    ) -> None:
         mock_lpdm = MagicMock(spec=LicensePoolDeliveryMechanism)
+        mock_lpdm.delivery_mechanism = MagicMock(spec=DeliveryMechanism)
+        mock_lpdm.delivery_mechanism.is_streaming = is_streaming
         assert (
             opds_api_fixture.api.can_fulfill_without_loan(
                 opds_api_fixture.mock_patron,
                 opds_api_fixture.mock_licensepool,
                 mock_lpdm,
             )
-            is True
+            is expected
         )
 
     def test_fulfill(self, opds_api_fixture: OPDSAPIFixture) -> None:

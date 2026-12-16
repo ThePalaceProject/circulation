@@ -14,9 +14,8 @@ from palace.manager.api.circulation.exceptions import (
     NotOnHold,
 )
 from palace.manager.api.circulation.fulfillment import (
-    RedirectFulfillment,
-    StreamingFulfillment,
     UrlFulfillment,
+    url_fulfillment,
 )
 from palace.manager.integration.license.opds.opds1.settings import (
     OPDSImporterLibrarySettings,
@@ -159,21 +158,9 @@ class BaseOPDSAPI[
         content_link = rep.public_url
         media_type = rep.media_type
 
-        fulfillment_strategy: UrlFulfillment
-        if requested_mechanism.is_streaming:
-            # A streaming mechanism is fulfilled with an OPDS entry holding
-            # the reader's link. That is what the feed tells the client to
-            # expect of it, because a streaming mechanism is given an OPDS
-            # entry indirection there, and a redirect would not match.
-            fulfillment_strategy = StreamingFulfillment(
-                content_link=content_link,
-                content_type=media_type,
-            )
-        else:
-            fulfillment_strategy = RedirectFulfillment(
-                content_link=content_link,
-                content_type=media_type,
-            )
+        fulfillment_strategy = url_fulfillment(
+            requested_mechanism, content_link, media_type
+        )
 
         if self.saml_wayfless_url_template:
             fulfillment_strategy = self.fulfill_saml_wayfless(
@@ -197,6 +184,14 @@ class BaseOPDSAPI[
         pool: LicensePool,
         lpdm: LicensePoolDeliveryMechanism,
     ) -> bool:
+        """A redirect needs no loan, but a reader does.
+
+        A streaming mechanism is fulfilled with an OPDS entry built around a
+        Loan, so there is nothing to hand back to a patron who has none.
+        Everything else here is a redirect to a URL, which anyone can follow.
+        """
+        if lpdm.delivery_mechanism.is_streaming:
+            return False
         return True
 
     def sort_delivery_mechanisms(
