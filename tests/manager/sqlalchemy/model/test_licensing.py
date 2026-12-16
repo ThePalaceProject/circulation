@@ -192,12 +192,13 @@ class TestDeliveryMechanism:
         self,
         test_delivery_mechanism_fixture: TestDeliveryMechanismFixture,
     ) -> None:
-        """The web reader an issue of a periodical is offered is not fulfillable.
+        """The web reader is not in `default_client_can_fulfill_lookup`.
 
-        It is the streaming reader a book is offered, and that reader is
-        kept out of `LicensePool.deliverable`, which is how an entry on an
-        external list is matched to a pool. The whole issue as one PDF is a
-        format we do fulfill, covered by `test_default_fulfillable`.
+        That lookup gates `LicensePool.deliverable`, which is how an entry
+        on an external list is matched to a pool. It is a separate question
+        from whether a patron can be handed the reader, which
+        `StreamingFulfillment` does. The whole issue as one PDF is in the
+        lookup, covered by `test_default_fulfillable`.
         """
         session = test_delivery_mechanism_fixture.transaction.session
 

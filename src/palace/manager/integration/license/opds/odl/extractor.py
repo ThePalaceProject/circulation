@@ -459,19 +459,6 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             formats.append((media_type, drm_scheme))
         return formats
 
-    @staticmethod
-    def _is_periodical_issue(publication: opds2.BasePublication) -> bool:
-        """Is this publication an issue of a periodical?
-
-        Read from the field `_extract_periodical_data` reads, so that the
-        serial an issue belongs to and the formats it is offered in are
-        decided the same way. Change one and change the other.
-
-        :param publication: Publication object
-        :return: Whether the publication is an issue of a serial
-        """
-        return publication.metadata.belongs_to.serial is not None
-
     @classmethod
     def _extract_medium(
         cls,
@@ -897,6 +884,7 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         publication: opds2.BasePublication,
         identifier: IdentifierData,
         medium: str | None,
+        periodical_issue: bool,
     ) -> CirculationData:
         # FIXME: It seems that OPDS 2.0 spec doesn't contain information about rights so we use the default one
         rights_uri = RightsStatus.rights_uri_from_string("")
@@ -908,7 +896,7 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             license_status = LicensePoolStatus.REMOVED
 
         formats = self._extract_opds2_formats(
-            publication.links, rights_uri, self._is_periodical_issue(publication)
+            publication.links, rights_uri, periodical_issue
         )
         links = [
             self._extract_link(link)
@@ -1013,9 +1001,6 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
         belongs_to = publication.metadata.belongs_to
         serial = belongs_to.serial
         if serial is None:
-            # `_is_periodical_issue` asks this same question to decide the
-            # formats an issue is offered. Keep the two in step, so that a
-            # publication cannot be an issue for one and not the other.
             return None
 
         serial_type = belongs_to.serial_type
@@ -1201,17 +1186,23 @@ class OPDS2WithODLExtractor[PublicationType: opds2.BasePublication](
             license_info_documents = {}
 
         medium = self._extract_medium(publication)
+        bibliographic = self._extract_bibliographic_data(
+            publication, identifier, medium
+        )
         if isinstance(publication, odl.Publication):
             circulation = self._extract_odl_circulation_data(
                 publication, license_info_documents, identifier, medium
             )
         else:
+            # The formats an issue is offered are decided from the serial it
+            # is linked with, so that a publication cannot be an issue for
+            # one and not the other.
             circulation = self._extract_opds2_circulation_data(
-                publication, identifier, medium
+                publication,
+                identifier,
+                medium,
+                periodical_issue=bibliographic.periodical is not None,
             )
-        bibliographic = self._extract_bibliographic_data(
-            publication, identifier, medium
-        )
 
         bibliographic.circulation = circulation
 
