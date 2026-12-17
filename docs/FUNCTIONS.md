@@ -113,13 +113,15 @@ this causes the rule to **fail open**.
 # hence the [0] — see "Some fields arrive as lists" below.
 has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
-# Treat a missing field as a known value
-get('PL', 'Grade12') == 'Grade12'
+# Treat a missing field as a known value.  The default has to have the same
+# shape as the stored value, so a list-shaped field needs a list default:
+# with a plain 'Grade12' default this matches ONLY patrons who have no PL.
+get('PL', ['Grade12'])[0] == 'Grade12'
 ```
 
 `get` can return any value, and a rule must produce `True` or `False`, so
 compare its result to something rather than leaving it on its own:
-`get('PL', 'Grade12')` is not a rule.
+`get('PL', ['Grade12'])` is not a rule.
 
 ---
 

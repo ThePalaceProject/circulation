@@ -477,10 +477,16 @@ class TestMakeValuesEvaluator:
             ),
             pytest.param("get('PL') == None", {}, True, id="get-absent-is-none"),
             pytest.param(
-                "get('PL', 'Grade12') == 'Grade12'", {}, True, id="get-default"
+                "get('PL', ['Grade12'])[0] == 'Grade12'", {}, True, id="get-default"
             ),
             pytest.param(
-                "get('PL', 'Grade12')[0] == 'Grade01'",
+                "get('PL', ['Grade12'])[0] == 'Grade12'",
+                {"PL": ["Grade12"]},
+                True,
+                id="get-default-matches-a-patron-who-has-the-value",
+            ),
+            pytest.param(
+                "get('PL', ['Grade12'])[0] == 'Grade01'",
                 {"PL": ["Grade01"]},
                 True,
                 id="get-default-ignored-when-present",
@@ -527,12 +533,15 @@ class TestMakeValuesEvaluator:
             pytest.param(r"has('PL\n')", id="has-trailing-newline"),
             pytest.param("has(1)", id="has-int"),
             pytest.param("has(None)", id="has-none"),
-            pytest.param("get('')", id="get-empty"),
-            pytest.param("get('not a key')", id="get-spaces"),
-            pytest.param("get('PL-grade')", id="get-hyphen"),
-            pytest.param(r"get('PL\n')", id="get-trailing-newline"),
-            pytest.param("get(1)", id="get-int"),
-            pytest.param("get(None)", id="get-none"),
+            # Compare the result: a bare get() returns None for any key, so
+            # the strict-bool check would raise even without the key check and
+            # these cases would pass with it removed.
+            pytest.param("get('') == None", id="get-empty"),
+            pytest.param("get('not a key') == None", id="get-spaces"),
+            pytest.param("get('PL-grade') == None", id="get-hyphen"),
+            pytest.param(r"get('PL\n') == None", id="get-trailing-newline"),
+            pytest.param("get(1) == None", id="get-int"),
+            pytest.param("get(None) == None", id="get-none"),
         ],
     )
     def test_a_key_that_is_not_a_field_name_is_rejected(self, expr: str) -> None:
