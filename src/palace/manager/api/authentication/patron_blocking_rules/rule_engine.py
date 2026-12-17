@@ -13,13 +13,19 @@ from simpleeval import (
     NameNotDefined,
 )
 
-from palace.util.exceptions import BasePalaceException
+from palace.util.exceptions import BasePalaceException, PalaceValueError
 
 MAX_RULE_LENGTH = 1000
 MAX_MESSAGE_LENGTH = 1000
 
 # Placeholder keys: alphanumeric + underscore, e.g. {patron_type}, {fines}
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_KEY_PATTERN = r"[A-Za-z0-9_]+"
+_PLACEHOLDER_RE = re.compile(rf"\{{({_KEY_PATTERN})\}}")
+
+# The same key syntax, used with .fullmatch() to check the key passed to the
+# has()/get() rule functions.  Sharing _KEY_PATTERN keeps the two in step: a
+# key those functions accept is exactly a key that could be written {key}.
+_KEY_RE = re.compile(_KEY_PATTERN)
 
 # Variable name prefix used when compiling placeholders to safe identifiers.
 _VAR_PREFIX = "__v_"
@@ -209,6 +215,74 @@ def make_evaluator(
     return EvalWithCompoundTypes(functions=functions, names={})
 
 
+def _check_lookup_key(function_name: str, key: Any) -> str:
+    """Check the key given to the ``has()`` or ``get()`` rule function.
+
+    The key must be a string that looks like a placeholder name, so that a rule
+    cannot ask about something that no placeholder could ever name.
+
+    :param function_name: The rule function the key was passed to, used in the
+        error message.
+    :param key: The value the rule passed as the key.
+    :returns: The key, as a string.
+    :raises PalaceValueError: If the key is not a string, or does not look like
+        a placeholder name.
+    """
+    if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+        raise PalaceValueError(
+            f"{function_name}() takes a field name made up of letters, digits "
+            f"and underscores, got {key!r}."
+        )
+    return key
+
+
+def make_values_evaluator(
+    values: Mapping[str, Any],
+    allowed_functions: Mapping[str, Callable[..., Any]] | None = None,
+) -> EvalWithCompoundTypes:
+    """Create an evaluator whose functions can look things up in *values*.
+
+    On top of :data:`DEFAULT_ALLOWED_FUNCTIONS`, rules get two functions that
+    read *values* directly:
+
+    * ``has(key)`` — ``True`` if *key* is present in *values*.
+    * ``get(key, default=None)`` — the value of *key*, or *default* if absent.
+
+    Both take the field name as a plain string literal, e.g. ``has('PL')``.
+    That matters: a ``{PL}`` placeholder is given a value before the rule runs,
+    and a rule that names a placeholder the patron does not have fails before
+    it can test for it.  A name written without braces is not substituted, so a
+    rule can guard on a field that is only there for some patrons::
+
+        has('PL') and get('PL')[0] not in ['Grade06', 'Grade07']
+
+    The ``[0]`` is not incidental: a SIP2 field the client does not know by
+    name arrives as a *list* of its values, so ``get('PL')`` is ``['Grade01']``
+    rather than ``'Grade01'``.  See ``docs/FUNCTIONS.md``.
+
+    Use this for every evaluator that runs a library's rules, both at
+    authentication time and at admin-save validation time, so that a rule
+    which validates also runs.
+
+    :param values: The placeholder values the rule is evaluated against.  The
+        mapping is read at call time, so later changes to it are visible to
+        the functions.
+    :param allowed_functions: Override the base function whitelist.  Defaults
+        to :data:`DEFAULT_ALLOWED_FUNCTIONS`.  ``has`` and ``get`` are always
+        added on top.
+    :returns: A configured :class:`~simpleeval.EvalWithCompoundTypes`.
+    """
+
+    def _has(key: Any) -> bool:
+        return _check_lookup_key("has", key) in values
+
+    def _get(key: Any, default: Any = None) -> Any:
+        return values.get(_check_lookup_key("get", key), default)
+
+    base = DEFAULT_ALLOWED_FUNCTIONS if allowed_functions is None else allowed_functions
+    return make_evaluator({**base, "has": _has, "get": _get})
+
+
 def validate_message(message: str) -> None:
     """Validate a patron blocking rule *message* string.
 
@@ -247,7 +321,10 @@ def validate_rule_expression(
     :param test_values: Mapping of placeholder key → test value used for the
         trial evaluation.  For live validation this is the dict returned by
         the provider's ``fetch_live_rule_validation_values``.
-    :param evaluator: A locked-down evaluator from :func:`make_evaluator`.
+    :param evaluator: A locked-down evaluator from
+        :func:`make_values_evaluator`, built over the same values.  An
+        evaluator from :func:`make_evaluator` has no ``has``/``get`` and
+        rejects any rule that calls them.
     :raises RuleValidationError: On any validation failure.
     """
     if not expr or not expr.strip():
@@ -303,7 +380,10 @@ def evaluate_rule_expression_strict_bool(
 
     :param expr: The raw rule expression string (same as stored).
     :param values: Mapping of placeholder key → runtime value.
-    :param evaluator: A locked-down evaluator from :func:`make_evaluator`.
+    :param evaluator: A locked-down evaluator from
+        :func:`make_values_evaluator`, built over the same values.  An
+        evaluator from :func:`make_evaluator` has no ``has``/``get`` and
+        rejects any rule that calls them.
     :param rule_name: Optional identifier for the rule, included in error messages.
     :returns: ``True`` if the patron should be *blocked*, ``False`` otherwise.
     :raises RuleEvaluationError: On missing placeholders, parse/eval errors, or
