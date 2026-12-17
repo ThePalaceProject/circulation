@@ -114,8 +114,8 @@ this causes the rule to **fail open**.
 has('PL') and get('PL')[0] not in ['Grade06', 'Grade07', 'Grade08']
 
 # Treat a missing field as a known value.  The default has to have the same
-# shape as the stored value, so a list-shaped field needs a list default:
-# with a plain 'Grade12' default this matches ONLY patrons who have no PL.
+# shape as the stored value: a plain 'Grade12' default would be indexed to
+# 'G', so a patron with no PL would not match.
 get('PL', ['Grade12'])[0] == 'Grade12'
 ```
 
