@@ -496,7 +496,7 @@ class Annotator(LoggerMixin):
                     ],
                 )
             )
-        elif edition.medium == Edition.AUDIO_MEDIUM:
+        elif cls._is_audio(edition):
             record.add_field(
                 Field(
                     tag="300",
@@ -547,7 +547,7 @@ class Annotator(LoggerMixin):
         file_type = None
         if edition.medium == Edition.BOOK_MEDIUM:
             file_type = "text file"
-        elif edition.medium == Edition.AUDIO_MEDIUM:
+        elif cls._is_audio(edition):
             file_type = "audio file"
         if file_type:
             record.add_field(
