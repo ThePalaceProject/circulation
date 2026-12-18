@@ -45,6 +45,35 @@ class Annotator(LoggerMixin):
         (Representation.PDF_MEDIA_TYPE, DeliveryMechanism.ADOBE_DRM): "Adobe PDF eBook",
     }
 
+    # Field 007 for a sound recording that is accessed remotely.
+    # See https://www.loc.gov/marc/bibliographic/bd007s.html
+    #   00 s = sound recording
+    #   01 r = remote
+    #   02 undefined
+    #   03 n = speed not applicable
+    #   04 u = playback channels unknown
+    #   05-11 n = not applicable (groove, dimensions, tape width, tape
+    #     configuration, kind of disc, kind of material, kind of cutting)
+    #   12 e = digital recording
+    #   13 u = capture and storage technique unknown
+    _007_SOUND_RECORDING = "sr nu" + "n" * 7 + "eu"
+
+    # Field 008/18-34 for a sound recording (Leader/06 = i).
+    # See https://www.loc.gov/marc/bibliographic/bd008m.html
+    #   18-19 nn = form of composition not applicable
+    #   20 n = format of music not applicable
+    #   21 n = music parts not applicable
+    #   22 blank = target audience unknown or not specified
+    #   23 o = online
+    #   24-29 blank = no accompanying matter
+    #   30-31 || = literary text not coded
+    #   32 undefined
+    #   33 n = transposition and arrangement not applicable
+    #   34 undefined
+    # TODO: Code 30-31 for fiction and nonfiction (for example, "f" for fiction).
+    #   Check that Work.fiction is reliable enough first.
+    _008_18_34_SOUND_RECORDING = "nnnn o" + " " * 6 + "|| n "
+
     @classmethod
     def marc_record(
         cls, work: Work, isbn_identifier: Identifier | None, license_pool: LicensePool
@@ -52,7 +81,7 @@ class Annotator(LoggerMixin):
         edition = license_pool.presentation_edition
         identifier = license_pool.identifier
 
-        record = cls._record()
+        record = cls._record(cls.leader(is_audio=cls._is_audio(edition)))
         cls.add_control_fields(record, identifier, license_pool, edition)
         cls.add_isbn(record, isbn_identifier)
 
@@ -66,7 +95,7 @@ class Annotator(LoggerMixin):
             cls.add_publisher(record, edition)
             cls.add_physical_description(record, edition)
             cls.add_series(record, edition)
-        cls.add_ebooks_subject(record)
+        cls.add_form_subject(record, edition)
         cls.add_distributor(record, license_pool)
         cls.add_summary(record, work)
         cls.add_genres(record, work)
@@ -161,7 +190,15 @@ class Annotator(LoggerMixin):
         return record
 
     @classmethod
-    def leader(cls, revised: bool = False) -> str:
+    def leader(cls, revised: bool = False, is_audio: bool = False) -> str:
+        """Build the record leader.
+
+        See https://www.loc.gov/marc/bibliographic/bdleader.html
+
+        :param revised: True if the record is corrected or revised.
+        :param is_audio: True if the record is for an audiobook.
+        :return: The 24 character leader.
+        """
         # The record length is automatically updated once fields are added.
         initial_record_length = "00000"
 
@@ -170,9 +207,10 @@ class Annotator(LoggerMixin):
         else:
             record_status = "n"  # New record
 
-        # Distributors consistently seem to use type "a" - language material - for
-        # ebooks, though there is also type "m" for computer files.
-        record_type = "a"
+        # 06 Type of record: an electronic resource is coded for its content.
+        # i = nonmusical sound recording for audiobooks, a = language material
+        # for everything else. Field 008/18-34 must use the matching layout.
+        record_type = "i" if is_audio else "a"
         bibliographic_level = "m"  # Monograph/item
 
         leader = (
@@ -197,14 +235,17 @@ class Annotator(LoggerMixin):
 
         record.add_field(Field(tag="005", data=utc_now().strftime("%Y%m%d%H%M%S.0")))
 
-        # Field 006: m = computer file, o = online, d = the file is a document
+        is_audio = cls._is_audio(edition)
+
+        # Field 006: m = computer file, o = online, and the type of computer
+        # file is h = sound for audiobooks or d = document for everything else.
         # See https://www.loc.gov/marc/bibliographic/bd006.html
         # Refer to the corresponding positions (18-34) in field 008 for descriptions
         # of field 006 character positions 01-17.
         # See https://www.loc.gov/marc/bibliographic/bd008c.html
         _006_00_00_form_of_material = "m"
         _006_06_06_form_of_item = "o"
-        _006_09_09_type_of_computer_file = "d"
+        _006_09_09_type_of_computer_file = "h" if is_audio else "d"
         _006_field = (
             _006_00_00_form_of_material
             + " " * 5
@@ -217,17 +258,15 @@ class Annotator(LoggerMixin):
         assert len(_006_field) == 18
         record.add_field(Field(tag="006", data=_006_field))
 
-        # Field 007: more details about electronic resource
-        # Since this depends on the pool, it might be better not to cache it.
-        # But it's probably not a huge problem if it's outdated.
-        # File formats: a=one format, m=multiple formats, u=unknown
-        if len(pool.available_delivery_mechanisms) == 1:
-            file_formats_code = "a"
-        else:
-            file_formats_code = "m"
+        # Field 007 for the electronic resource. Audiobooks also get a second
+        # 007 for the sound recording.
+        # See https://www.loc.gov/marc/bibliographic/bd007c.html
+        # See https://www.loc.gov/marc/bibliographic/bd007s.html
         record.add_field(
-            Field(tag="007", data="cr cn ---" + file_formats_code + "nuuu")
+            Field(tag="007", data=cls._007_electronic_resource(pool, is_audio))
         )
+        if is_audio:
+            record.add_field(Field(tag="007", data=cls._007_SOUND_RECORDING))
 
         # Field 008 (fixed-length data elements):
         # 00-05 Date entered on file
@@ -248,15 +287,21 @@ class Annotator(LoggerMixin):
         # TODO: Start tracking place of publication when available. Since we don't have
         # this yet, assume everything was published in the US.
         data += "xxu"
-        # 18-22 (multiple fields)
-        data += "     "
-        # 23 Form of item
-        data += "o"  # "o" = Online
-        # 24-28 (multiple fields)
-        data += "     "
-        # 29-34 Conference publication, Festschrift, Index, (undefined), Literary Form, Biography
-        # These should all (except the undefined position) be '|' for "No attempt to code".
-        data += "||| ||"
+        # 18-34 use the layout that matches Leader/06. Audiobooks use the
+        # Music layout, and everything else uses the Books layout.
+        # See https://www.loc.gov/marc/bibliographic/bd008b.html
+        if is_audio:
+            data += cls._008_18_34_SOUND_RECORDING
+        else:
+            # 18-22 (multiple fields)
+            data += "     "
+            # 23 Form of item
+            data += "o"  # "o" = Online
+            # 24-28 (multiple fields)
+            data += "     "
+            # 29-34 Conference publication, Festschrift, Index, (undefined), Literary Form, Biography
+            # These should all (except the undefined position) be '|' for "No attempt to code".
+            data += "||| ||"
         # 35-37 Language
         language = "eng"
         if edition and edition.language:
@@ -269,6 +314,38 @@ class Annotator(LoggerMixin):
         # 39 Cataloging source
         data += "d"
         record.add_field(Field(tag="008", data=data))
+
+    @staticmethod
+    def _is_audio(edition: Edition | None) -> bool:
+        """Return True if the edition is an audiobook."""
+        return edition is not None and edition.medium == Edition.AUDIO_MEDIUM
+
+    @classmethod
+    def _007_electronic_resource(cls, pool: LicensePool, is_audio: bool) -> str:
+        """Build the field 007 data for a remote electronic resource.
+
+        See https://www.loc.gov/marc/bibliographic/bd007c.html
+
+        :param pool: The license pool, used to count the file formats.
+        :param is_audio: True if the resource is an audiobook.
+        :return: The 14 character field 007 data.
+        """
+        # 03 Color: n = not applicable for audio, c = multicolored for
+        # everything else.
+        # 05 Sound: a = sound for audio, blank = no sound for everything else.
+        # 06-08 Image bit depth: nnn = not applicable for audio, --- = unknown
+        # for everything else.
+        color = "n" if is_audio else "c"
+        sound = "a" if is_audio else " "
+        bit_depth = "nnn" if is_audio else "---"
+
+        # 09 File formats: a = one format, m = multiple formats.
+        file_formats = "a" if len(pool.available_delivery_mechanisms) == 1 else "m"
+
+        data = "cr " + color + "n" + sound + bit_depth + file_formats + "nuuu"
+        # If the length is not correct, then this is a programming error.
+        assert len(data) == 14
+        return data
 
     @classmethod
     def add_marc_organization_code(cls, record: Record, marc_org: str) -> None:
@@ -420,7 +497,7 @@ class Annotator(LoggerMixin):
                     ],
                 )
             )
-        elif edition.medium == Edition.AUDIO_MEDIUM:
+        elif cls._is_audio(edition):
             record.add_field(
                 Field(
                     tag="300",
@@ -471,7 +548,7 @@ class Annotator(LoggerMixin):
         file_type = None
         if edition.medium == Edition.BOOK_MEDIUM:
             file_type = "text file"
-        elif edition.medium == Edition.AUDIO_MEDIUM:
+        elif cls._is_audio(edition):
             file_type = "audio file"
         if file_type:
             record.add_field(
@@ -530,14 +607,26 @@ class Annotator(LoggerMixin):
             )
 
     @classmethod
-    def add_ebooks_subject(cls, record: Record) -> None:
-        # This is a general subject that can be added to all records.
+    def add_form_subject(cls, record: Record, edition: Edition | None) -> None:
+        """Add a general LCSH form subject for the kind of electronic resource.
+
+        Audiobooks get "Audiobooks." (sh93004333). Everything else gets
+        "Electronic books." (sh93007047).
+
+        See https://www.loc.gov/marc/bibliographic/bd655.html
+        See https://id.loc.gov/authorities/subjects/sh93004333
+        See https://id.loc.gov/authorities/subjects/sh93007047
+
+        :param record: The record to add the field to.
+        :param edition: The edition, used to tell audiobooks from ebooks.
+        """
+        term = "Audiobooks." if cls._is_audio(edition) else "Electronic books."
         record.add_field(
             Field(
                 tag="655",
                 indicators=Indicators(" ", "0"),
                 subfields=[
-                    Subfield("a", "Electronic books."),
+                    Subfield("a", term),
                 ],
             )
         )

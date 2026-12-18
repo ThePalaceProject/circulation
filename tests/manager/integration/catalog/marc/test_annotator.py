@@ -100,15 +100,69 @@ def annotator_fixture(
 
 
 class TestAnnotator:
+    @pytest.mark.parametrize(
+        "medium, add_second_format, expected_type_of_record, expected_007s, expected_008_18_34, expected_655",
+        [
+            pytest.param(
+                Edition.BOOK_MEDIUM,
+                False,
+                "a",
+                ["cr cn ---anuuu"],
+                "     o     ||| ||",
+                "Electronic books.",
+                id="book",
+            ),
+            pytest.param(
+                Edition.AUDIO_MEDIUM,
+                False,
+                "i",
+                ["cr nnannnanuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
+                "Audiobooks.",
+                id="audio",
+            ),
+            pytest.param(
+                Edition.AUDIO_MEDIUM,
+                True,
+                "i",
+                ["cr nnannnmnuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
+                "Audiobooks.",
+                id="audio-multiple-formats",
+            ),
+        ],
+    )
     def test_marc_record(
         self,
         db: DatabaseTransactionFixture,
         annotator_fixture: AnnotatorFixture,
+        medium: str,
+        add_second_format: bool,
+        expected_type_of_record: str,
+        expected_007s: list[str],
+        expected_008_18_34: str,
+        expected_655: str,
     ) -> None:
         work, pool = annotator_fixture.test_work()
         annotator = annotator_fixture.annotator
+        pool.presentation_edition.medium = medium
+        if add_second_format:
+            LicensePoolDeliveryMechanism.set(
+                pool.data_source,
+                pool.identifier,
+                Representation.PDF_MEDIA_TYPE,
+                DeliveryMechanism.ADOBE_DRM,
+                RightsStatus.IN_COPYRIGHT,
+            )
 
         record = annotator.marc_record(work, pool.identifier, pool)
+        assert str(record.leader)[6] == expected_type_of_record
+        assert [field.value() for field in record.get_fields("007")] == expected_007s
+        [field_008] = record.get_fields("008")
+        assert field_008.value()[18:35] == expected_008_18_34
+        annotator_fixture.assert_field(
+            record, "655", {"a": expected_655}, Indicators(" ", "0")
+        )
         assert annotator_fixture.record_tags(record) == {
             1,
             5,
@@ -205,13 +259,17 @@ class TestAnnotator:
         library_record = library_marc_record(delta=True)
         assert library_record.leader.record_status == "c"
 
-    def test_leader(self, annotator_fixture: AnnotatorFixture):
-        leader = annotator_fixture.annotator.leader(False)
-        assert leader == "00000nam  2200000   4500"
-
-        # If the record is revised, the leader is different.
-        leader = Annotator.leader(True)
-        assert leader == "00000cam  2200000   4500"
+    @pytest.mark.parametrize(
+        "revised, is_audio, expected",
+        [
+            pytest.param(False, False, "00000nam  2200000   4500", id="new"),
+            pytest.param(True, False, "00000cam  2200000   4500", id="revised"),
+            pytest.param(False, True, "00000nim  2200000   4500", id="new-audio"),
+            pytest.param(True, True, "00000cim  2200000   4500", id="revised-audio"),
+        ],
+    )
+    def test_leader(self, revised: bool, is_audio: bool, expected: str) -> None:
+        assert Annotator.leader(revised, is_audio=is_audio) == expected
 
     @freeze_time()
     def test_add_control_fields(
@@ -262,6 +320,56 @@ class TestAnnotator:
         annotator_fixture.assert_control_field(
             record, "008", now.strftime("%y%m%d") + "s2018    xxu     o     ||| ||fre d"
         )
+
+    @pytest.mark.parametrize(
+        "medium, expected_006, expected_007s, expected_008_18_34",
+        [
+            pytest.param(
+                Edition.BOOK_MEDIUM,
+                "m     o  d        ",
+                ["cr cn ---anuuu"],
+                "     o     ||| ||",
+                id="book",
+            ),
+            pytest.param(
+                Edition.AUDIO_MEDIUM,
+                "m     o  h        ",
+                ["cr nnannnanuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
+                id="audio",
+            ),
+            pytest.param(
+                None,
+                "m     o  d        ",
+                ["cr cn ---anuuu"],
+                "     o     ||| ||",
+                id="no-edition",
+            ),
+        ],
+    )
+    def test_add_control_fields_medium(
+        self,
+        db: DatabaseTransactionFixture,
+        annotator_fixture: AnnotatorFixture,
+        medium: str | None,
+        expected_006: str,
+        expected_007s: list[str],
+        expected_008_18_34: str,
+    ) -> None:
+        edition, pool = db.edition(with_license_pool=True)
+        if medium is not None:
+            edition.medium = medium
+
+        record = annotator_fixture.record()
+        annotator_fixture.annotator.add_control_fields(
+            record, pool.identifier, pool, edition if medium is not None else None
+        )
+
+        annotator_fixture.assert_control_field(record, "006", expected_006)
+        assert [field.value() for field in record.get_fields("007")] == expected_007s
+        [field_008] = record.get_fields("008")
+        assert len(field_008.value()) == 40
+        assert field_008.value()[18:35] == expected_008_18_34
 
     def test_add_marc_organization_code(self, annotator_fixture: AnnotatorFixture):
         record = annotator_fixture.record()
@@ -585,11 +693,30 @@ class TestAnnotator:
         assert "Romance" == romance_field.get_subfields("a")[0]
         assert "Library Simplified" == romance_field.get_subfields("2")[0]
 
-    def test_add_ebooks_subject(self, annotator_fixture: AnnotatorFixture):
+    @pytest.mark.parametrize(
+        "medium, expected_term",
+        [
+            pytest.param(Edition.BOOK_MEDIUM, "Electronic books.", id="book"),
+            pytest.param(Edition.AUDIO_MEDIUM, "Audiobooks.", id="audio"),
+            pytest.param(None, "Electronic books.", id="no-edition"),
+        ],
+    )
+    def test_add_form_subject(
+        self,
+        db: DatabaseTransactionFixture,
+        annotator_fixture: AnnotatorFixture,
+        medium: str | None,
+        expected_term: str,
+    ) -> None:
+        edition = None
+        if medium is not None:
+            edition = db.edition()
+            edition.medium = medium
+
         record = annotator_fixture.record()
-        annotator_fixture.annotator.add_ebooks_subject(record)
+        annotator_fixture.annotator.add_form_subject(record, edition)
         annotator_fixture.assert_field(
-            record, "655", {"a": "Electronic books."}, Indicators(" ", "0")
+            record, "655", {"a": expected_term}, Indicators(" ", "0")
         )
 
     def test_add_web_client_urls_empty(self, annotator_fixture: AnnotatorFixture):
