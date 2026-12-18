@@ -22,6 +22,7 @@ pytest_plugins = [
     "tests.fixtures.overdrive",
     "tests.fixtures.pyinstrument",
     "tests.fixtures.redis",
+    "tests.fixtures.review_harness",
     "tests.fixtures.s3",
     "tests.fixtures.search",
     "tests.fixtures.services",
