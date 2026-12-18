@@ -101,11 +101,12 @@ def annotator_fixture(
 
 class TestAnnotator:
     @pytest.mark.parametrize(
-        "medium, add_second_format, expected_007s, expected_655",
+        "medium, add_second_format, expected_type_of_record, expected_007s, expected_655",
         [
             pytest.param(
                 Edition.BOOK_MEDIUM,
                 False,
+                "a",
                 ["cr cn ---anuuu"],
                 "Electronic books.",
                 id="book",
@@ -113,6 +114,7 @@ class TestAnnotator:
             pytest.param(
                 Edition.AUDIO_MEDIUM,
                 False,
+                "i",
                 ["cr nnannnanuuu", "sr nunnnnnnneu"],
                 "Audiobooks.",
                 id="audio",
@@ -120,6 +122,7 @@ class TestAnnotator:
             pytest.param(
                 Edition.AUDIO_MEDIUM,
                 True,
+                "i",
                 ["cr nnannnmnuuu", "sr nunnnnnnneu"],
                 "Audiobooks.",
                 id="audio-multiple-formats",
@@ -132,6 +135,7 @@ class TestAnnotator:
         annotator_fixture: AnnotatorFixture,
         medium: str,
         add_second_format: bool,
+        expected_type_of_record: str,
         expected_007s: list[str],
         expected_655: str,
     ) -> None:
@@ -148,6 +152,7 @@ class TestAnnotator:
             )
 
         record = annotator.marc_record(work, pool.identifier, pool)
+        assert str(record.leader)[6] == expected_type_of_record
         assert [field.value() for field in record.get_fields("007")] == expected_007s
         annotator_fixture.assert_field(
             record, "655", {"a": expected_655}, Indicators(" ", "0")
@@ -248,13 +253,17 @@ class TestAnnotator:
         library_record = library_marc_record(delta=True)
         assert library_record.leader.record_status == "c"
 
-    def test_leader(self, annotator_fixture: AnnotatorFixture):
-        leader = annotator_fixture.annotator.leader(False)
-        assert leader == "00000nam  2200000   4500"
-
-        # If the record is revised, the leader is different.
-        leader = Annotator.leader(True)
-        assert leader == "00000cam  2200000   4500"
+    @pytest.mark.parametrize(
+        "revised, is_audio, expected",
+        [
+            pytest.param(False, False, "00000nam  2200000   4500", id="new"),
+            pytest.param(True, False, "00000cam  2200000   4500", id="revised"),
+            pytest.param(False, True, "00000nim  2200000   4500", id="new-audio"),
+            pytest.param(True, True, "00000cim  2200000   4500", id="revised-audio"),
+        ],
+    )
+    def test_leader(self, revised: bool, is_audio: bool, expected: str) -> None:
+        assert Annotator.leader(revised, is_audio=is_audio) == expected
 
     @freeze_time()
     def test_add_control_fields(
@@ -307,24 +316,27 @@ class TestAnnotator:
         )
 
     @pytest.mark.parametrize(
-        "medium, expected_006, expected_007s",
+        "medium, expected_006, expected_007s, expected_008_18_34",
         [
             pytest.param(
                 Edition.BOOK_MEDIUM,
                 "m     o  d        ",
                 ["cr cn ---anuuu"],
+                "     o     ||| ||",
                 id="book",
             ),
             pytest.param(
                 Edition.AUDIO_MEDIUM,
                 "m     o  h        ",
                 ["cr nnannnanuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
                 id="audio",
             ),
             pytest.param(
                 None,
                 "m     o  d        ",
                 ["cr cn ---anuuu"],
+                "     o     ||| ||",
                 id="no-edition",
             ),
         ],
@@ -336,6 +348,7 @@ class TestAnnotator:
         medium: str | None,
         expected_006: str,
         expected_007s: list[str],
+        expected_008_18_34: str,
     ) -> None:
         edition, pool = db.edition(with_license_pool=True)
         if medium is not None:
@@ -348,6 +361,9 @@ class TestAnnotator:
 
         annotator_fixture.assert_control_field(record, "006", expected_006)
         assert [field.value() for field in record.get_fields("007")] == expected_007s
+        [field_008] = record.get_fields("008")
+        assert len(field_008.value()) == 40
+        assert field_008.value()[18:35] == expected_008_18_34
 
     def test_add_marc_organization_code(self, annotator_fixture: AnnotatorFixture):
         record = annotator_fixture.record()

@@ -58,6 +58,22 @@ class Annotator(LoggerMixin):
     #   13 u = capture and storage technique unknown
     _007_SOUND_RECORDING = "sr nu" + "n" * 7 + "eu"
 
+    # Field 008/18-34 for a sound recording (Leader/06 = i).
+    # See https://www.loc.gov/marc/bibliographic/bd008m.html
+    #   18-19 nn = form of composition not applicable
+    #   20 n = format of music not applicable
+    #   21 n = music parts not applicable
+    #   22 blank = target audience unknown or not specified
+    #   23 o = online
+    #   24-29 blank = no accompanying matter
+    #   30-31 || = literary text not coded
+    #   32 undefined
+    #   33 n = transposition and arrangement not applicable
+    #   34 undefined
+    # TODO: Code 30-31 for fiction and nonfiction (for example, "f" for fiction).
+    #   Check that Work.fiction is reliable enough first.
+    _008_18_34_SOUND_RECORDING = "nnnn o" + " " * 6 + "|| n "
+
     @classmethod
     def marc_record(
         cls, work: Work, isbn_identifier: Identifier | None, license_pool: LicensePool
@@ -65,7 +81,7 @@ class Annotator(LoggerMixin):
         edition = license_pool.presentation_edition
         identifier = license_pool.identifier
 
-        record = cls._record()
+        record = cls._record(cls.leader(is_audio=cls._is_audio(edition)))
         cls.add_control_fields(record, identifier, license_pool, edition)
         cls.add_isbn(record, isbn_identifier)
 
@@ -174,7 +190,15 @@ class Annotator(LoggerMixin):
         return record
 
     @classmethod
-    def leader(cls, revised: bool = False) -> str:
+    def leader(cls, revised: bool = False, is_audio: bool = False) -> str:
+        """Build the record leader.
+
+        See https://www.loc.gov/marc/bibliographic/bdleader.html
+
+        :param revised: True if the record is corrected or revised.
+        :param is_audio: True if the record is for an audiobook.
+        :return: The 24 character leader.
+        """
         # The record length is automatically updated once fields are added.
         initial_record_length = "00000"
 
@@ -183,9 +207,10 @@ class Annotator(LoggerMixin):
         else:
             record_status = "n"  # New record
 
-        # Distributors consistently seem to use type "a" - language material - for
-        # ebooks, though there is also type "m" for computer files.
-        record_type = "a"
+        # 06 Type of record: an electronic resource is coded for its content.
+        # i = nonmusical sound recording for audiobooks, a = language material
+        # for everything else. Field 008/18-34 must use the matching layout.
+        record_type = "i" if is_audio else "a"
         bibliographic_level = "m"  # Monograph/item
 
         leader = (
@@ -262,15 +287,21 @@ class Annotator(LoggerMixin):
         # TODO: Start tracking place of publication when available. Since we don't have
         # this yet, assume everything was published in the US.
         data += "xxu"
-        # 18-22 (multiple fields)
-        data += "     "
-        # 23 Form of item
-        data += "o"  # "o" = Online
-        # 24-28 (multiple fields)
-        data += "     "
-        # 29-34 Conference publication, Festschrift, Index, (undefined), Literary Form, Biography
-        # These should all (except the undefined position) be '|' for "No attempt to code".
-        data += "||| ||"
+        # 18-34 use the layout that matches Leader/06. Audiobooks use the
+        # Music layout, and everything else uses the Books layout.
+        # See https://www.loc.gov/marc/bibliographic/bd008b.html
+        if is_audio:
+            data += cls._008_18_34_SOUND_RECORDING
+        else:
+            # 18-22 (multiple fields)
+            data += "     "
+            # 23 Form of item
+            data += "o"  # "o" = Online
+            # 24-28 (multiple fields)
+            data += "     "
+            # 29-34 Conference publication, Festschrift, Index, (undefined), Literary Form, Biography
+            # These should all (except the undefined position) be '|' for "No attempt to code".
+            data += "||| ||"
         # 35-37 Language
         language = "eng"
         if edition and edition.language:
