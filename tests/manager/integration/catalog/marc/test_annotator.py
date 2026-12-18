@@ -101,13 +101,14 @@ def annotator_fixture(
 
 class TestAnnotator:
     @pytest.mark.parametrize(
-        "medium, add_second_format, expected_type_of_record, expected_007s, expected_655",
+        "medium, add_second_format, expected_type_of_record, expected_007s, expected_008_18_34, expected_655",
         [
             pytest.param(
                 Edition.BOOK_MEDIUM,
                 False,
                 "a",
                 ["cr cn ---anuuu"],
+                "     o     ||| ||",
                 "Electronic books.",
                 id="book",
             ),
@@ -116,6 +117,7 @@ class TestAnnotator:
                 False,
                 "i",
                 ["cr nnannnanuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
                 "Audiobooks.",
                 id="audio",
             ),
@@ -124,6 +126,7 @@ class TestAnnotator:
                 True,
                 "i",
                 ["cr nnannnmnuuu", "sr nunnnnnnneu"],
+                "nnnn o      || n ",
                 "Audiobooks.",
                 id="audio-multiple-formats",
             ),
@@ -137,6 +140,7 @@ class TestAnnotator:
         add_second_format: bool,
         expected_type_of_record: str,
         expected_007s: list[str],
+        expected_008_18_34: str,
         expected_655: str,
     ) -> None:
         work, pool = annotator_fixture.test_work()
@@ -154,6 +158,8 @@ class TestAnnotator:
         record = annotator.marc_record(work, pool.identifier, pool)
         assert str(record.leader)[6] == expected_type_of_record
         assert [field.value() for field in record.get_fields("007")] == expected_007s
+        [field_008] = record.get_fields("008")
+        assert field_008.value()[18:35] == expected_008_18_34
         annotator_fixture.assert_field(
             record, "655", {"a": expected_655}, Indicators(" ", "0")
         )

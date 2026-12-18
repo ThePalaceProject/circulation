@@ -330,10 +330,11 @@ class Annotator(LoggerMixin):
         :param is_audio: True if the resource is an audiobook.
         :return: The 14 character field 007 data.
         """
-        # 03 Color: c = multicolored for books, n = not applicable for audio.
-        # 05 Sound: blank = no sound for books, a = sound for audio.
-        # 06-08 Image bit depth: --- = unknown for books, nnn = not applicable
-        # for audio.
+        # 03 Color: n = not applicable for audio, c = multicolored for
+        # everything else.
+        # 05 Sound: a = sound for audio, blank = no sound for everything else.
+        # 06-08 Image bit depth: nnn = not applicable for audio, --- = unknown
+        # for everything else.
         color = "n" if is_audio else "c"
         sound = "a" if is_audio else " "
         bit_depth = "nnn" if is_audio else "---"
