@@ -609,6 +609,19 @@ class TestAnnotator:
         )
         assert [] == record.get_fields("380")
 
+    def test_add_physical_description_other_medium(
+        self,
+        db: DatabaseTransactionFixture,
+        annotator_fixture: AnnotatorFixture,
+    ) -> None:
+        video = db.edition()
+        video.medium = Edition.VIDEO_MEDIUM
+
+        record = annotator_fixture.record()
+        annotator_fixture.annotator.add_physical_description(record, video)
+        assert [] == record.get_fields("300", "336", "347")
+        assert {"337", "338"} == {field.tag for field in record.get_fields()}
+
     def test_add_series(
         self,
         db: DatabaseTransactionFixture,
