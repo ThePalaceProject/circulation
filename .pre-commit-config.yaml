@@ -71,6 +71,9 @@ repos:
           - --config
           - .pymarkdown.config.json
           - scan
+        # A skill's YAML front matter has to carry its whole description on
+        # one line, which no line-length rule can accommodate.
+        exclude: ^\.claude/skills/
 
   -   repo: local
       hooks:
@@ -79,6 +82,23 @@ repos:
           language: fail
           entry: Please remove src/palace/__init__.py - palace must remain a PEP 420 namespace.
           files: (^|/)src/palace/__init__\.py$
+
+      # The local review detectors. Each one was derived from something a
+      # review bot actually flagged on a merged PR; see
+      # scripts/review/bot-finding-classification.md for the evidence and
+      # scripts/review/README.md for how to run them by hand.
+      #
+      # This runs the whole suite in one pass so the tri-state rigor floor can
+      # size the change once: a small, non-critical edit only warns, while
+      # anything touching a critical path blocks. It reads the staged diff
+      # itself, which is why it takes no filenames.
+      -   id: local-review
+          name: Local review detectors
+          language: system
+          entry: python3 scripts/review/run_checks.py --staged --quiet
+          pass_filenames: false
+          require_serial: true
+          files: \.py$
 
 # Exclude test files, since they may be intentionally malformed
 exclude: ^tests/files/
