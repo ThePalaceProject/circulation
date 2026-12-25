@@ -2874,15 +2874,15 @@ wheels = [
 
 [[package]]
 name = "pydantic-xml"
-version = "2.22.0"
+version = "2.23.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pydantic-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6c/b5/eb7a11ba976a6f7f5b49fc41affbc3139999f0e8d7100579e33a607e97b5/pydantic_xml-2.22.0.tar.gz", hash = "sha256:3f3382a0aaa5117e117541cdb4e5b6ceeaa7d9ffeea7b30e742a8b221589bca8", size = 26863, upload-time = "2026-10-18T14:44:06.164Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/ea/9899be70e6bfbc981a70d7fc889a07ae5a2c98d761f7d41a3da547e18e73/pydantic_xml-2.23.0.tar.gz", hash = "sha256:c2e869765aa98b9cc6e03a0c60d64948f25057f0103953e30c91d324f00e2291", size = 27290, upload-time = "2026-12-20T17:18:19.827Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/39/f5/0996ae493cbfac75053996058fd7c08455d1aa9419bd6613323814126b14/pydantic_xml-2.22.0-py3-none-any.whl", hash = "sha256:ba457056a6e8fa94bd7d9da0441480127740cf03ed59cf4e60abc0390512ab27", size = 43467, upload-time = "2026-10-18T14:44:07.565Z" },
+    { url = "https://files.pythonhosted.org/packages/73/54/662f8a8b48523419e9bbed150f81b141f492a8a3f90ca311048e97a16807/pydantic_xml-2.23.0-py3-none-any.whl", hash = "sha256:cdc77030a6133ec93c5b5f34001710c941ebb5b4d03ab876260078e844cab47d", size = 43521, upload-time = "2026-12-20T17:18:20.752Z" },
 ]
 
 [[package]]
