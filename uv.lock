@@ -3719,11 +3719,11 @@ wheels = [
 
 [[package]]
 name = "types-croniter"
-version = "8.0.0.20261217"
+version = "8.0.1.20261223"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1c/fc/3893e53e97d9b80839f33dab9d4650cce26329e47e8f6d1447dfa149afaf/types_croniter-8.0.0.20261217.tar.gz", hash = "sha256:390fc949c10e22a7b154d20cdfdba42e7845df0bb78b84fa9b99f9f020a3334a", size = 12589, upload-time = "2026-12-17T07:52:06.161Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/e1/759224d191ed2ebb922fb732678a9bf7808b42bac87299d6021591949f96/types_croniter-8.0.1.20261223.tar.gz", hash = "sha256:790eccd8ec1812979239361ac4a5a0014a6b00eb1b730d23208c2bf3b89169b4", size = 12687, upload-time = "2026-12-23T07:58:33.273Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b8/9f/b2650f790bc79528490f379c8ab67ed6776a225050b059226db1a6edf7d8/types_croniter-8.0.0.20261217-py3-none-any.whl", hash = "sha256:2da6e8a276d6fc89a63e1411c60b17b95bbe193d39c5a8801cc20f844cfaade5", size = 9827, upload-time = "2026-12-17T07:52:05.454Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/3a/17b9233a7e1e667ea4626a02c3c70daa90718c754a8c78b161019d9628fd/types_croniter-8.0.1.20261223-py3-none-any.whl", hash = "sha256:156434da96f590062c750a9cdb03fb7994552f5c857936f58e64ba2a822291d7", size = 9827, upload-time = "2026-12-23T07:58:32.41Z" },
 ]
 
 [[package]]
