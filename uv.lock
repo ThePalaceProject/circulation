@@ -2368,7 +2368,7 @@ ci = [
     { name = "dunamai", specifier = ">=1.26.2,<2" },
     { name = "pre-commit", specifier = ">=4.6.2,<5" },
     { name = "tox", specifier = ">=4.60.0,<5" },
-    { name = "tox-docker", specifier = ">=5.0,<6" },
+    { name = "tox-docker", specifier = ">=5.0,<7" },
     { name = "tox-gh-actions", specifier = ">=3.0,<4" },
     { name = "tox-uv", specifier = ">=1.36.0,<2" },
 ]
@@ -3639,15 +3639,15 @@ wheels = [
 
 [[package]]
 name = "tox-docker"
-version = "5.0.0"
+version = "6.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "docker" },
     { name = "tox" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/de/3c/dcec11dadd48a8f2ba276cd499a4db46a0c70388e0505dae46730a185a35/tox_docker-5.0.0.tar.gz", hash = "sha256:3cbfe70713910b9dbb9f74e20a5c42f19da42d375bac7d6a3ccc11aed0738d7a", size = 19779, upload-time = "2024-05-25T12:50:22.173Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/22/b0ecf2fef8136dbb8712e021f81d5edb1616cb767a020107c85ba5f0630d/tox_docker-6.0.0.tar.gz", hash = "sha256:ac0bc8f09839de638b73d19e380090b4549150fcd75a8e63e17b5b4aec1b9ff1", size = 21041, upload-time = "2026-12-26T13:54:36.366Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fc/98/82381ccd7adf9b1d4b488199b916f0b77068e449b7186f8aeeb9f5264f1e/tox_docker-5.0.0-py3-none-any.whl", hash = "sha256:7dd7293ea286dff422eab6c23a70652147b275eb436c02e97a90ac59ba41f8a8", size = 29561, upload-time = "2024-05-25T12:50:20.636Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/0c/3a0cebdbcaf4f0d6883a06480ebbfcd02c3c04dc222b7f7ce049b22c33cc/tox_docker-6.0.0-py3-none-any.whl", hash = "sha256:46170e689c50a50a41a08644820c2fa44225b8a950c4c0971e72e3f564c5195a", size = 24611, upload-time = "2026-12-26T13:54:35.425Z" },
 ]
 
 [[package]]
