@@ -86,9 +86,16 @@ src/palace/manager/core/_version.py
 celerybeat-schedule.db
 
 # Claude
-.claude/
+# Not `.claude/`: git does not descend into an excluded directory, so the
+# negations below would never be reached.
+.claude/*
 !.claude/settings.json
+# Skills are shared project procedure, not per-developer settings.
+!.claude/skills/
 CLAUDE.local.md
 
 # direnv
 .envrc
+
+# Per-branch review evidence, written from scripts/review/evidence-template.md
+.review/
